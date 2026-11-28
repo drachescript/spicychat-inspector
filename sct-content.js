@@ -8,12 +8,12 @@
  const editor=()=>routeInfo.category.endsWith('-editor');
  const allowDetails=()=>cfg?.mode!=='health';
  function listen(target,name,fn,options){target.addEventListener(name,fn,options);handlers.push(()=>target.removeEventListener(name,fn,options));}
- function note(event,route=routeInfo){if(!enabled()||!allowed)return;const e=C.safeEvent({...event,route:route.category,creationType:event.creationType||route.creationType,nativeCreationId:event.nativeCreationId||route.nativeCreationId,hidden:document.hidden,qolVersion:C.version(document.documentElement?.getAttribute('data-ds-qol-version'))});if(!C.accepts(cfg.mode,e))return;
+ function note(event,route=routeInfo){if(!enabled()||!allowed)return;const e=C.safeEvent({phase:'observation',...event,route:route.category,creationType:event.creationType||route.creationType,nativeCreationId:event.nativeCreationId||route.nativeCreationId,hidden:document.hidden,qolVersion:C.version(document.documentElement?.getAttribute('data-ds-qol-version'))});if(!C.accepts(cfg.mode,e))return;
    const n=sequence++;if(queue.length>=256){dropped++;return;}queue.push({sequence:n,ts:Date.now(),event:e});if(queue.length>=48)void flush();else if(!timer)timer=setTimeout(()=>{timer=null;void flush();},350);
  }
  function health(name,extra={},route=routeInfo){note({kind:'health',source:'browser-lifecycle-observation',health:name,...extra},route);}
  async function flush(){if(timer){clearTimeout(timer);timer=null;}if(flight)return flight;if(!cfg||!allowed||!queue.length)return;const id=cfg.recordingId,stream=streamId,gen=epoch;const batch=queue.splice(0,64);let reportedDropped=0,reportedUnconfirmed=0;
-   if((dropped||unconfirmed)&&batch.length<64){reportedDropped=dropped;reportedUnconfirmed=unconfirmed;batch.push({sequence:sequence++,ts:Date.now(),event:{kind:'health',source:'browser-lifecycle-observation',health:'coverage',dropped,unconfirmed}});dropped=unconfirmed=0;}
+   if((dropped||unconfirmed)&&batch.length<64){reportedDropped=dropped;reportedUnconfirmed=unconfirmed;batch.push({sequence:sequence++,ts:Date.now(),event:{kind:'health',phase:'observation',source:'browser-lifecycle-observation',health:'coverage',dropped,unconfirmed}});dropped=unconfirmed=0;}
    const data={type:'SCT_BATCH',recordingId:id,streamId:stream,items:batch};
    const promise=(async()=>{let ack;try{ack=await send(data);}catch(_){}if(!ack?.ok&&gen===epoch&&enabled()){await new Promise(r=>setTimeout(r,400));try{ack=await send(data);}catch(_){}}if(gen===epoch){if(!ack?.ok||ack.notActive){unconfirmed+=batch.length+reportedUnconfirmed;dropped+=reportedDropped;}else if((ack.dropped||ack.invalid||ack.conflicts)&& (reportedDropped||reportedUnconfirmed)){dropped+=reportedDropped;unconfirmed+=reportedUnconfirmed;}}return ack;})();flight=promise;
    try{return await promise;}finally{if(flight===promise)flight=null;if(gen===epoch&&queue.length&&!timer&&!stopping)timer=setTimeout(()=>{timer=null;void flush();},0);}

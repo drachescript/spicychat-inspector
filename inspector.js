@@ -4,7 +4,7 @@ const INTEREST_RE = /(sfw|nsfw|safe|safety|moder|filter|restrict|flag|feature|ex
 const PRIVATE_IDENTIFIER_KEY_RE = /^(?:x)?(?:guestuserid|guestid|userid|visitorid|deviceid|clientid|anonymousid|anonid|installationid|installid|fingerprintid)$/;
 function isPrivateIdentifierKey(k) { return PRIVATE_IDENTIFIER_KEY_RE.test(String(k || '').replace(/[-_]/g, '').toLowerCase()); }
 const PRIVATE_IDENTIFIER_VALUE_RE = /((?:[\"']?(?:x[-_])?(?:guest[-_]?user[-_]?id|guest[-_]?id|user[-_]?id|visitor[-_]?id|device[-_]?id|client[-_]?id|anon(?:ymous)?[-_]?id|install(?:ation)?[-_]?id|fingerprint[-_]?id)[\"']?)\s*[:=]\s*[\"']?)([A-Za-z0-9._~+/=-]+)/gi;
-const SECRET_KEY_RE = /(authorization|cookie|set-cookie|password|passwd|secret|auth[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|session|jwt|csrf|xsrf|api[_-]?key|client[_-]?secret|p?_?psid)/i;
+const SECRET_KEY_RE = /(authorization|cookie|set-cookie|password|passwd|secret|auth[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|session|jwt|csrf|xsrf|api[_-]?key|client[_-]?secret|p?_?psid|credential)/i;
 function isSecretKey(k) {
   // These exact, Inspector-generated report fields contain only bounded counts,
   // timestamps and route categories — not session IDs, credentials or cookies.
@@ -59,7 +59,7 @@ function inspectorRedactUrlsInText(value) {
     ? inspectorSafeUrl(safe) : safe;
 }
 
-function redactExportString(value) { return inspectorRedactUrlsInText(String(value ?? '').replace(SECRET_VALUE_RE, '[REDACTED]').replace(PSID_VALUE_RE, (m, key, sep) => `${key}${sep}[REDACTED]`).replace(PRIVATE_IDENTIFIER_VALUE_RE, (m, prefix) => `${prefix}[REDACTED]`)); }
+function redactExportString(value) { return inspectorRedactUrlsInText(String(value ?? '').replace(/sct_install_[A-Za-z0-9_-]{43}/g,'[REDACTED_SCT_INSTALLATION]').replace(SECRET_VALUE_RE, '[REDACTED]').replace(PSID_VALUE_RE, (m, key, sep) => `${key}${sep}[REDACTED]`).replace(PRIVATE_IDENTIFIER_VALUE_RE, (m, prefix) => `${prefix}[REDACTED]`)); }
 
 async function msg(data) { const res = await chrome.runtime.sendMessage(data); if (!res?.ok) throw new Error(res?.error || 'Request failed'); return res; }
 function esc(v) { return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
@@ -286,19 +286,21 @@ function buildNativeCharacterRatingDiagnostics(events) {
 // This is a *timeline of observed HTTP activity*, not evidence of native UI
 // persistence, QoL completion history, or a guaranteed Dislike action.
 function buildFeedbackTransactionTimeline(events) {
-  const ratings = [], nativeEvents = [], preflights = [];
+  const ratings = [], nativeEvents = [], preflights = [], seenRequests = new Set();
+  let duplicateResponseObservations=0;
   for (const e of events) {
     if (e.type !== 'network' || e.browserObserver !== true) continue;
     const ts = Number(e.requestStartedAt) || eventTs(e);
     const status = Number(e.status ?? 0);
     const tabId = Number.isInteger(e.tabId) ? e.tabId : null;
+    if (['browser-rating-response','browser-character-rating-response'].includes(e.subtype)&&typeof e.requestId==='string'&&e.requestId){const key=JSON.stringify([e.subtype,e.requestId,tabId,e.requestStartedAt??ts,status]);if(seenRequests.has(key)){duplicateResponseObservations++;continue;}seenRequests.add(key);}
     if (e.subtype === 'browser-rating-response') {
       if (String(e.method || '').toUpperCase() === 'OPTIONS') {
         preflights.push({ts, status, tabId});
       } else if (String(e.method || '').toUpperCase() === 'POST') {
         const id = String(e.requestBody?.itemId || '').toLowerCase();
         if (/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id))
-          ratings.push({id, ts, status, tabId});
+          ratings.push({id, ts, status, tabId, value:typeof e.requestBody?.rating==='number'&&Number.isFinite(e.requestBody.rating)?e.requestBody.rating:null});
       }
     } else if (e.subtype === 'browser-character-rating-response' && String(e.eventName || '') === 'characterRating') {
       const id = String(e.botId || '').toLowerCase();
@@ -341,7 +343,8 @@ function buildFeedbackTransactionTimeline(events) {
   let pairedNativeEvents=0, unpairedNativeEvents=0, successfulRatingOnlyBots=0;
   let repeatedNativeEventBots=0, ratingFailThenSuccessBots=0, crossWorkerRetryBots=0, repeatedSuccessfulRatingBots=0, crossTabSuccessfulRepeatBots=0;
   const recent = [];
-  let sequence = 0;
+  let sequence = 0, repeatedSameValuePosts=0, crossTabSameValuePosts=0, changedValuePosts=0, unknownValueSuccesses=0, botsWithSameValueRepeats=0;
+  const repeatIntervals=[];
   for (const [,group] of byBot) {
     const botLabel = `bot ${++sequence}`; // Ephemeral label; no bot ID in summaries.
     const used = new Set();
@@ -358,6 +361,9 @@ function buildFeedbackTransactionTimeline(events) {
     }
     const successes=group.ratings.filter(r=>r.status>=200 && r.status<300);
     const failures=group.ratings.filter(r=>r.status===0 || r.status>=400);
+    let same=0,changed=0,cross=0,previous=null;
+    for(const r of successes){if(r.value===null){unknownValueSuccesses++;previous=null;continue;}if(previous){if(r.value===previous.value){same++;repeatIntervals.push(r.ts-previous.ts);if(r.tabId!==null&&previous.tabId!==null&&r.tabId!==previous.tabId)cross++;}else changed++;}previous=r;}
+    if(same)botsWithSameValueRepeats++;repeatedSameValuePosts+=same;crossTabSameValuePosts+=cross;changedValuePosts+=changed;
     if(successes.length>1){repeatedSuccessfulRatingBots++;if(new Set(successes.map(x=>x.tabId).filter(x=>x!==null)).size>1)crossTabSuccessfulRepeatBots++;}
     if(successes.length && !group.native.length) successfulRatingOnlyBots++;
     if(group.native.length>1) repeatedNativeEventBots++;
@@ -368,9 +374,10 @@ function buildFeedbackTransactionTimeline(events) {
     recent.push({ts:group.lastTs,botLabel,ratingPosts:group.ratings.length,
       ratingHttp2xx:successes.length,ratingFailures:failures.length,
       nativeEvents:group.native.length,nativeHttp2xx:group.native.filter(e=>e.status>=200 && e.status<300).length,
-      matchedNearbyRatingEvents:confirmedPairs,workerTabs:new Set([...group.ratings,...group.native].map(e=>e.tabId).filter(x=>x!==null)).size});
+      matchedNearbyRatingEvents:confirmedPairs,repeatedSameValuePosts:same,crossTabSameValuePosts:cross,changedValuePosts:changed,workerTabs:new Set([...group.ratings,...group.native].map(e=>e.tabId).filter(x=>x!==null)).size});
   }
-  return {ratingPosts:ratings.length,ratingHttp2xx:ratings.filter(r=>r.status>=200&&r.status<300).length,
+  repeatIntervals.sort((a,b)=>a-b);const mid=Math.floor(repeatIntervals.length/2),medianRepeatIntervalMs=repeatIntervals.length?(repeatIntervals[mid]+repeatIntervals[Math.floor((repeatIntervals.length-1)/2)])/2:null;
+  return {duplicateResponseObservations,repeatedSameValuePosts,crossTabSameValuePosts,changedValuePosts,unknownValueSuccesses,botsWithSameValueRepeats,medianRepeatIntervalMs,ratingPosts:ratings.length,ratingHttp2xx:ratings.filter(r=>r.status>=200&&r.status<300).length,
     ratingFailures:ratings.filter(r=>r.status===0||r.status>=400).length,
     preflights:preflights.length,preflight401:preflights.filter(p=>p.status===401).length,
     ratingPostsWithFailedPreflight,nativeEvents:nativeEvents.length,
@@ -378,7 +385,7 @@ function buildFeedbackTransactionTimeline(events) {
     uniqueBotCount:byBot.size,pairedNativeEvents,unpairedNativeEvents,
     successfulRatingOnlyBots,repeatedNativeEventBots,ratingFailThenSuccessBots,crossWorkerRetryBots,repeatedSuccessfulRatingBots,crossTabSuccessfulRepeatBots,
     recent:recent.sort((a,b)=>b.ts-a.ts).slice(0,12),
-    note:'HTTP 2xx confirms request acceptance, not saved recommendation/UI state. Same-bot native event pairing is temporal and cannot prove a persisted Dislike. OPTIONS has no bot ID and is associated by tab/time only.'};
+    note:'HTTP 2xx confirms request acceptance, not saved recommendation/UI state. Same-bot native event pairing is temporal and cannot prove a persisted Dislike. OPTIONS has no bot ID and is associated by tab/time only. Same-value repeats compare consecutive successful known ratings for a bot; value changes and unknown values are separate. These are observed requests, not proof of redundancy, account identity or QoL version responsibility.'};
 }
 
 function buildApiEndpointInventory(events) {
@@ -3065,8 +3072,8 @@ function buildTierResearch(events,rows){
     const key=JSON.stringify([r.pageId,r.tierEpoch,tier]);let scope=scopes.get(key);if(!scope){scope={tier,times:[]};scopes.set(key,scope);}if(r.status>=200&&r.status<300)scope.times.push(r.ts);
   }
   for(const {tier,times} of scopes.values()){const stat=byTier[tier];stat.observedPageEpochs++;let lo=0,peak=0;for(let i=0;i<times.length;i++){while(times[lo]<=times[i]-86400000)lo++;peak=Math.max(peak,i-lo+1);}stat.largestObservedPageEpochRolling24h=Math.max(stat.largestObservedPageEpochRolling24h,peak);}
-  const roleCounts={},evidenceCounts={};for(const p of profiles)for(const role of p.observedRoles)roleCounts[role]=(roleCounts[role]||0)+1;for(const r of rows){const key=r.tierEvidence||'not-recorded';evidenceCounts[key]=(evidenceCounts[key]||0)+1;}for(const [tier,stat] of Object.entries(byTier))stat.supportReportedQuota=QUOTA_TIER_REFERENCE[tier]??null;
-  return {responsesWithKnownTier:rows.filter(r=>safeObservedTier(r.tier)!=='unknown').length,responsesWithoutKnownTier:rows.filter(r=>safeObservedTier(r.tier)==='unknown').length,byTier,tierObservations:observations.length,knownLabelTransitions:observations.filter(e=>e.priorTier&&e.priorTier!=='unknown'&&e.observedTier!=='unknown'&&e.priorTier!==e.observedTier).length,recentTierObservations:observations.slice(-50).map(({ts,observedTier,priorTier,tierEpoch})=>({ts,observedTier,priorTier,tierEpoch})),profileObservations:profiles.length,profilesWithRole:profiles.filter(e=>e.observedRoles.length).length,observedRoleCounts:roleCounts,profileEvidenceConflicts:profiles.filter(e=>e.tierEvidence==='conflicting-tier-evidence-at-response').length,responseEvidenceCounts:evidenceCounts,supportReportedQuotaByTier:QUOTA_TIER_REFERENCE,coverage:'Explicit support-confirmed role mapping (Free, paid_minimal, paid_basic, paid_premium); legacy free accepted, unpaid unmapped. Profile roles used only in the same document within five minutes of observation. Conflicts remain unknown. Historical generation events without tier evidence are not retroactively assigned. Tier totals are local responses, not account quotas. No account identity across pages/devices; label changes alone do not prove subscription changes.'};
+  const roleCounts={},resolvedProfileTierCounts={},nativeLabelCounts={},evidenceCounts={};for(const p of profiles){const t=p.resolvedTier||'unknown';resolvedProfileTierCounts[t]=(resolvedProfileTierCounts[t]||0)+1;}for(const o of observations){nativeLabelCounts[o.observedTier]=(nativeLabelCounts[o.observedTier]||0)+1;}for(const p of profiles)for(const role of p.observedRoles)roleCounts[role]=(roleCounts[role]||0)+1;for(const r of rows){const key=r.tierEvidence||'not-recorded';evidenceCounts[key]=(evidenceCounts[key]||0)+1;}for(const [tier,stat] of Object.entries(byTier))stat.supportReportedQuota=QUOTA_TIER_REFERENCE[tier]??null;
+  return {responsesWithKnownTier:rows.filter(r=>safeObservedTier(r.tier)!=='unknown').length,responsesWithoutKnownTier:rows.filter(r=>safeObservedTier(r.tier)==='unknown').length,byTier,tierObservations:observations.length,knownLabelTransitions:observations.filter(e=>e.priorTier&&e.priorTier!=='unknown'&&e.observedTier!=='unknown'&&e.priorTier!==e.observedTier).length,recentTierObservations:observations.slice(-50).map(({ts,observedTier,priorTier,tierEpoch})=>({ts,observedTier,priorTier,tierEpoch})),profileObservations:profiles.length,profilesWithRole:profiles.filter(e=>e.observedRoles.length).length,observedRoleCounts:roleCounts,resolvedProfileTierCounts,nativeLabelCounts,latestProfileObservations:profiles.slice().sort((a,b)=>a.ts-b.ts).slice(-20).map(({ts,observedTier,resolvedTier,tierEvidence})=>({ts,observedTier,resolvedTier,tierEvidence})),profileEvidenceConflicts:profiles.filter(e=>e.tierEvidence==='conflicting-tier-evidence-at-response').length,responseEvidenceCounts:evidenceCounts,supportReportedQuotaByTier:QUOTA_TIER_REFERENCE,coverage:'Explicit support-confirmed role mapping (Free, paid_minimal, paid_basic, paid_premium); legacy free accepted, unpaid unmapped. Profile roles used only in the same document within five minutes of observation. Conflicts remain unknown. Historical generation events without tier evidence are not retroactively assigned. Tier totals are local responses, not account quotas. No account identity across pages/devices; label changes alone do not prove subscription changes.'};
 }
 function buildLoreFormResearch(events){
   const samples=events.filter(e=>e.type==='research'&&e.subtype==='lorebook-import-form-observed').map(researchProjection).sort((a,b)=>a.ts-b.ts);
@@ -3214,7 +3221,7 @@ function buildGenerationQuotaResearch(events,captureBounds=null){
   for(const h of [1,6,12,24,48]){const ms=h*3600000;let lo=0,peak=0;for(let i=0;i<times.length;i++){while(times[lo]<=times[i]-ms)lo++;peak=Math.max(peak,i-lo+1);}const end=last??0;windows[h+'h']={peak,atCaptureEnd:times.filter(t=>t>end-ms&&t<=end).length,fullTimeSpanObserved:first!=null&&last-first>=ms};}
   let episode=null,prevSuccess=null,successSinceRestriction=0,episodes=[],episodeCount=0;
   for(const r of rows){if(r.status===429){if(!episode){episode={first429Ts:r.ts,last429Ts:r.ts,priorSuccessTs:prevSuccess,successfulResponsesSincePreviousEpisode:successSinceRestriction,attempts429:0};successSinceRestriction=0;episodeCount++;}episode.last429Ts=r.ts;episode.attempts429++;}else if(r.status>=200&&r.status<300){if(episode){episodes.push({...episode,firstObservedSuccessTs:r.ts,observedGapMs:r.ts-episode.last429Ts});episode=null;}prevSuccess=r.ts;successSinceRestriction++;}}
-  return {trackerDiagnostics,tierResearch:buildTierResearch(events,rows),targetedResearch:buildTargetedQuotaResearch(events),restrictionSpans:buildObservedRestrictionSpans(rows),supportReference:{quotaByTier:QUOTA_TIER_REFERENCE,restrictionReferenceHours:24,intendedReset:"full-reset-reported-not-verified",additional429ExtendsRestriction:"reported-no-not-independently-verified",sharedErrorCode:"SC-001-5201",upgradeCeiling:"reported-immediate-not-independently-verified"},observedResponses:rows.length,successfulResponses:success.length,rateLimitedResponses:limits.length,otherResponses:rows.length-success.length-limits.length,firstCaptureTs:first,lastCaptureTs:last,windows,generationTypes:types,recoveryEpisodeCount:episodeCount,recoveryEpisodes:episodes.slice(-100),unresolvedEpisode:episode,rateLimitSamples:limits.slice(-100).map(r=>({ts:r.ts,code:r.code,headers:r.headers})),coverage:'Captured HTTP responses across observed tabs, potentially multiple accounts; not server quota consumption. Missing events, other devices and retention can undercount. Recovery timestamps are observed attempts, not exact reset times. No quota or countdown inferred.',historyRetention:'Existing Inspector retention; export recordings for cross-day comparisons.'};
+  return {captureAvailability:{generationResponses:rows.length?'observed':'not-observed',quotaSnapshots:trackerDiagnostics.quotaStateValidation.stateSamples?'observed':'not-observed',quotaButton:trackerDiagnostics.quotaStateValidation.uiSamples?'observed':'not-observed',serverUsage:null,note:'No captured activity is not proof of zero account usage or a disabled tracker.'},trackerDiagnostics,tierResearch:buildTierResearch(events,rows),targetedResearch:buildTargetedQuotaResearch(events),restrictionSpans:buildObservedRestrictionSpans(rows),supportReference:{quotaByTier:QUOTA_TIER_REFERENCE,restrictionReferenceHours:24,intendedReset:"full-reset-reported-not-verified",additional429ExtendsRestriction:"reported-no-not-independently-verified",sharedErrorCode:"SC-001-5201",upgradeCeiling:"reported-immediate-not-independently-verified"},observedResponses:rows.length,successfulResponses:success.length,rateLimitedResponses:limits.length,otherResponses:rows.length-success.length-limits.length,firstCaptureTs:first,lastCaptureTs:last,windows,generationTypes:types,recoveryEpisodeCount:episodeCount,recoveryEpisodes:episodes.slice(-100),unresolvedEpisode:episode,rateLimitSamples:limits.slice(-100).map(r=>({ts:r.ts,code:r.code,headers:r.headers})),coverage:'Captured HTTP responses across observed tabs, potentially multiple accounts; not server quota consumption. Missing events, other devices and retention can undercount. Recovery timestamps are observed attempts, not exact reset times. No quota or countdown inferred.',historyRetention:'Existing Inspector retention; export recordings for cross-day comparisons.'};
 }
 // Report-only evidence. All grouping keys and entry IDs remain internal to this calculation.
 function loreResearchEndpoint(e){
@@ -4024,7 +4031,8 @@ function renderOverview() {
   if (s.qolTrace?.operations?.count) chips.push(['QoL trace ops', s.qolTrace.operations.count]);
   const extra = [];
   if(s.generationQuotaResearch?.observedResponses){const q=s.generationQuotaResearch;extra.push(`<div><strong>Generation quota research:</strong> ${q.successfulResponses} successful response(s) · ${q.rateLimitedResponses} HTTP 429 · observed rolling 24h peak ${q.windows['24h'].peak} · ${q.recoveryEpisodes.length} observed recovery episode(s). <em>Support-reported quota reference; local observations do not establish actual reset time or countdown.</em></div>`);}
-  if(s.generationQuotaResearch?.tierResearch){const t=s.generationQuotaResearch.tierResearch;if(t.tierObservations||t.profileObservations||t.responsesWithKnownTier)extra.push(`<div><strong>Subscription tier evidence:</strong> ${t.responsesWithKnownTier} generation response(s) with observed tier · ${t.responsesWithoutKnownTier} unknown · ${t.knownLabelTransitions} observed label change(s) · ${t.profilesWithRole}/${t.profileObservations} profile response(s) with allowlisted role evidence · ${t.responseEvidenceCounts['conflicting-tier-evidence-at-response']||0} conflicting generation observation(s). <em>Role mapping is support-confirmed; actual account usage remains unknown.</em></div>`);}
+  if(s.generationQuotaResearch?.tierResearch){const t=s.generationQuotaResearch.tierResearch;if(t.tierObservations||t.profileObservations||t.responsesWithKnownTier)extra.push(`<div><strong>Subscription tier evidence:</strong> ${t.responsesWithKnownTier} generation response(s) with observed tier · ${t.responsesWithoutKnownTier} unknown · ${t.knownLabelTransitions} observed label change(s) · ${t.profilesWithRole}/${t.profileObservations} profile response(s) with allowlisted role evidence · ${t.responseEvidenceCounts['conflicting-tier-evidence-at-response']||0} conflicting generation observation(s). Resolved profile tier evidence: ${Object.entries(t.resolvedProfileTierCounts||{}).map(([tier,n])=>`${esc(tier)} ×${n}`).join(' · ')||'not observed'}. <em>Role mapping is support-confirmed; actual account usage remains unknown.</em></div>`);}
+  if(s.generationQuotaResearch?.captureAvailability){const a=s.generationQuotaResearch.captureAvailability;extra.push(`<div><strong>Quota observation coverage:</strong> native responses ${esc(a.generationResponses)} · QoL state ${esc(a.quotaSnapshots)} · quota button ${esc(a.quotaButton)}. <em>Server account usage unavailable; no observations do not mean zero usage.</em></div>`);}
   if(s.generationQuotaResearch?.trackerDiagnostics){const d=s.generationQuotaResearch.trackerDiagnostics;extra.push(`<div><strong>Quota tracker witnesses:</strong> ${d.quotaWitnessCount} state/UI sample(s) · ${d.qolGenerationTypeCorrelation.matchedResponses} QoL/network matches · ${d.storedDeliveryTests} stored Driver delivery test(s) · ${d.coverageGaps.gapCount} tab observation gap(s) ≥30 min. Not authoritative account usage.</div>`);if(d.quotaStateValidation){const v=d.quotaStateValidation;extra.push(`<div><strong>Quota-state compatibility:</strong> ${v.stateSamples} state sample(s) · ${v.normalizedFields} normalized field(s) · ${v.unsupportedFields+v.invalidFields} rejected field(s) · ${v.pairedUiSamples} paired UI sample(s) · ${v.countMismatchCandidates+v.renderedCountMismatchCandidates} count mismatch candidate(s) · ${v.olderAnchorCandidates} older anchor candidate(s) · ${v.prematurePassedEstimateCandidates+v.expiredActiveEstimateCandidates} state/UI estimate mismatch candidate(s) · ${v.cycleRefChanges} cycle reference change(s) · ${v.manualEstimateResets} manual estimate reset(s). Older discarded values cannot be restored; local comparisons are not server quota evidence.</div>`);}}
   if(s.generationQuotaResearch?.targetedResearch?.validMarkerEvents){const r=s.generationQuotaResearch.targetedResearch;extra.push(`<div><strong>Targeted quota tests:</strong> ${r.validMarkerEvents} stored marker(s) · ${r.liveRuns} live run(s) · ${r.simulatedRuns} simulated run(s) · ${r.conflictingSequenceEvents} conflicting sequence(s). <em>Driver-reported evidence, not server-confirmed tests.</em></div>`);}
   if(s.lorebookImportResearch?.formResearch?.observations){const f=s.lorebookImportResearch.formResearch;extra.push(`<div><strong>Lorebook import form:</strong> ${f.observations} sampled states · ${f.saveClickEvents} observed Save clicks · ${f.formReplacements} sampled form/control replacements · ${f.formChangedBeforeSubmitTransitions} observed pre-submit interruptions. <em>Clicks do not prove successful submission.</em></div>`);}
@@ -4062,7 +4070,7 @@ function renderOverview() {
   }
   if (s.feedbackTransactionTimeline?.ratingPosts || s.feedbackTransactionTimeline?.nativeEvents || s.feedbackTransactionTimeline?.preflights) {
     const f=s.feedbackTransactionTimeline;
-    extra.push(`<div><strong>Feedback HTTP timeline:</strong> ${f.ratingHttp2xx}/${f.ratingPosts} Recombee POST(s) HTTP 2xx · ${f.ratingFailures} failed/aborted rating POST(s) · ${f.preflight401} CORS preflight 401(s) · ${f.nativeHttp2xx}/${f.nativeEvents} native characterRating event(s) HTTP 2xx · ${f.pairedNativeEvents} native event(s) with nearby successful same-bot rating · ${f.ratingFailThenSuccessBots} bot(s) with a failed-then-successful rating (${f.crossWorkerRetryBots} observed across worker tabs). ${f.repeatedNativeEventBots} bot(s) had repeated native event requests. <em>Pairing is temporal; API acceptance does not verify the visible Dislike, and no saved feedback history is inferred.</em></div>`);
+    extra.push(`<div><strong>Feedback HTTP timeline:</strong> ${f.ratingHttp2xx}/${f.ratingPosts} Recombee POST(s) HTTP 2xx · ${f.ratingFailures} failed/aborted rating POST(s) · ${f.preflight401} CORS preflight 401(s) · ${f.nativeHttp2xx}/${f.nativeEvents} native characterRating event(s) HTTP 2xx · ${f.pairedNativeEvents} native event(s) with nearby successful same-bot rating · ${f.ratingFailThenSuccessBots} bot(s) with a failed-then-successful rating (${f.crossWorkerRetryBots} observed across worker tabs). ${f.repeatedNativeEventBots} bot(s) had repeated native event requests. ${f.repeatedSameValuePosts??0} consecutive same-value successful repeats (${f.crossTabSameValuePosts??0} across tabs); ${f.changedValuePosts??0} rating changes; ${f.unknownValueSuccesses??0} successful requests without a captured rating value. <em>Pairing is temporal; API acceptance does not verify the visible Dislike, and no saved feedback history is inferred.</em></div>`);
   }
   if (s.apiEndpointInventory?.top?.length) {
     const a=s.apiEndpointInventory;
@@ -4487,7 +4495,7 @@ function sanitizeForExport(value, depth = 0, parentKey = "") {
   if (Array.isArray(value)) return value.map(v => sanitizeForExport(v, depth + 1, parentKey));
   if (typeof value === 'object') {
     const out = {};
-    for (const [k,v] of Object.entries(value)) out[k] = parentKey === 'pageStartupSessions' && k === 'sessions' && typeof v === 'number' ? v : isSecretKey(k) ? '[REDACTED]' : (/^(?:locationHash|urlHash|fragment)$/i.test(k) || (k==='hash' && typeof v==='string' && v.startsWith('#'))) ? '[REDACTED_FRAGMENT]' : /^(?:search|queryString)$/i.test(k) && typeof v === 'string' ? inspectorSafeUrl(v) : sanitizeForExport(v, depth + 1, k);
+    for (const [k,v] of Object.entries(value)) if(!/sct_install_[A-Za-z0-9_-]{43}/.test(k)) out[k] = parentKey === 'pageStartupSessions' && k === 'sessions' && typeof v === 'number' ? v : isSecretKey(k) ? '[REDACTED]' : (/^(?:locationHash|urlHash|fragment)$/i.test(k) || (k==='hash' && typeof v==='string' && v.startsWith('#'))) ? '[REDACTED_FRAGMENT]' : /^(?:search|queryString)$/i.test(k) && typeof v === 'string' ? inspectorSafeUrl(v) : sanitizeForExport(v, depth + 1, k);
     return out;
   }
   return String(value);

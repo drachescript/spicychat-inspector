@@ -71,7 +71,7 @@
   const PRIVATE_IDENTIFIER_KEY_RE = /^(?:x)?(?:guestuserid|guestid|userid|visitorid|deviceid|clientid|anonymousid|anonid|installationid|installid|fingerprintid)$/;
   function isPrivateIdentifierKey(k) { return PRIVATE_IDENTIFIER_KEY_RE.test(String(k || '').replace(/[-_]/g, '').toLowerCase()); }
   const PRIVATE_IDENTIFIER_VALUE_RE = /((?:[\"']?(?:x[-_])?(?:guest[-_]?user[-_]?id|guest[-_]?id|user[-_]?id|visitor[-_]?id|device[-_]?id|client[-_]?id|anon(?:ymous)?[-_]?id|install(?:ation)?[-_]?id|fingerprint[-_]?id)[\"']?)\s*[:=]\s*[\"']?)([A-Za-z0-9._~+/=-]+)/gi;
-  const SECRET_KEY_RE = /(authorization|cookie|set-cookie|password|passwd|secret|access[_-]?token|refresh[_-]?token|id[_-]?token|session|jwt|csrf|xsrf|api[_-]?key|client[_-]?secret|p?_?psid)/i;
+  const SECRET_KEY_RE = /(authorization|cookie|set-cookie|password|passwd|secret|access[_-]?token|refresh[_-]?token|id[_-]?token|session|jwt|csrf|xsrf|api[_-]?key|client[_-]?secret|p?_?psid|credential)/i;
   function isSecretKey(k) {
     if (/^(?:typesenseSearchKey|x-typesense-api-key)$/i.test(String(k || ''))) return false;
     return SECRET_KEY_RE.test(k) || isPrivateIdentifierKey(k);
@@ -86,6 +86,7 @@
   function redactString(s) {
     if (typeof s !== 'string') return s;
     return s
+      .replace(/sct_install_[A-Za-z0-9_-]{43}/g,'[REDACTED_SCT_INSTALLATION]')
       .replace(JWT_RE, '[REDACTED_JWT]')
       .replace(BEARER_RE, 'Bearer [REDACTED]')
       .replace(URLENC_SECRET_RE, (m, prefix, key) => `${prefix}${key}=[REDACTED]`)
@@ -182,6 +183,7 @@
     if (value.redacted === true && Object.keys(value).every(k => ['redacted','kind','chars','fingerprint','count','keys'].includes(k))) return value;
     const out = {};
     for (const [key, item] of Object.entries(value).slice(0, 1200)) {
+      if(/sct_install_[A-Za-z0-9_-]{43}/.test(key))continue;
       if (key === 'content' || key === 'text' || key === 'description' || key === 'summary') {
         out[key] = item && typeof item === 'object' && item.redacted === true
           ? scrubNativeMemoryBody(item, depth + 1) : nativeMemoryMeta(item);
