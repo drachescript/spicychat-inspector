@@ -1803,10 +1803,17 @@ function buildCounterDriverDiagnostics(events) {
   const bySubtype = {};
   for (const e of logical) bySubtype[e.subtype || '(unknown)'] = (bySubtype[e.subtype || '(unknown)'] || 0) + 1;
 
-  const sends = logical.filter(e => e.subtype === 'counter-send');
-  const confirms = logical.filter(e => e.subtype === 'counter-confirmed');
+  // Driver v0.1.12 can deliver unprefixed actions through the legacy marker
+  // envelope. The structured counter-event-v1 path already canonicalizes
+  // send-attempt and confirmed. Count both representations after the existing
+  // mirror reconciliation; retain original subtypes for forensic breakdowns.
+  // Unprefixed actions must belong to the counter role, not story/explorer.
+  const isCounterMarker = (e, legacy, current) => e.subtype === legacy ||
+    (e.role === 'counter' && e.subtype === current);
+  const sends = logical.filter(e => isCounterMarker(e, 'counter-send', 'send-attempt'));
+  const confirms = logical.filter(e => isCounterMarker(e, 'counter-confirmed', 'confirmed'));
   const sendErrors = logical.filter(e => e.subtype === 'counter-send-error');
-  const maintenanceReloads = logical.filter(e => e.subtype === 'counter-maintenance-reload');
+  const maintenanceReloads = logical.filter(e => isCounterMarker(e, 'counter-maintenance-reload', 'maintenance-reload'));
   const dailyLimits = logical.filter(e => e.subtype === 'counter-daily-limit');
   const stalls = logical.filter(e => e.subtype === 'driver-stalled');
   const heartbeatSummaries = logical.filter(e => e.subtype === 'heartbeat-summary');
@@ -1862,8 +1869,8 @@ function buildCounterDriverDiagnostics(events) {
     startTs: logical.length ? logical[0].ts : null,
     endTs: logical.length ? logical[logical.length-1].ts : null,
     wallClockMs: logical.length > 1 ? Math.max(0,(logical[logical.length-1].ts||0)-(logical[0].ts||0)) : 0,
-    firstSendNumber: sendNums.length ? Math.min(...sendNums) : null,
-    lastSendNumber: sendNums.length ? Math.max(...sendNums) : null,
+    firstSendNumber: sendNums.length ? sendNums.reduce((n,v)=>Math.min(n,v),Infinity) : null,
+    lastSendNumber: sendNums.length ? sendNums.reduce((n,v)=>Math.max(n,v),-Infinity) : null,
     lastConfirmed,
     nextNumber: lastConfirmed == null ? null : lastConfirmed + 1,
     retriedNumbers: retriedNumbers.slice(-50),
