@@ -1,8 +1,8 @@
 (() => {
   // Static source stamp: never call the runtime manifest API from an injected
   // page script. The runtime API can disappear after a hot extension reload.
-  const INSPECTOR_VERSION = '0.1.16';
-  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.16-sct-20261128-r1';
+  const INSPECTOR_VERSION = '0.1.17';
+  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.17-sct-20261128-r1';
   const PAGE_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   // The main collector and the additive Driver-support probe are two IIFEs in
   // the same content-script world. Link their shutdowns by this *instance-local*
@@ -3655,8 +3655,8 @@ function quotaGenerationMetadata(v){
   })();
   // Share the main collector's immutable source stamp; do not access runtime
   // manifest APIs from the Driver-support content-script probe.
-  const inspectorVersion = contentLifetime?.version || '0.1.16';
-  const inspectorBuildId = contentLifetime?.buildId || 'sci-content-0.1.16-sct-20261128-r1';
+  const inspectorVersion = contentLifetime?.version || '0.1.17';
+  const inspectorBuildId = contentLifetime?.buildId || 'sci-content-0.1.17-sct-20261128-r1';
 
   function stopStaleHeartbeat() {
     if (stopped) return;
