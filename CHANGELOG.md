@@ -1,3 +1,12 @@
+## 0.1.19
+- Improved Dislike diagnostics by separating missing native rating controls from failed rating requests and identifying nearby worker activity.
+- Added Research Export run summaries for discovery, startup, checkpoint timings and observed completion or failure.
+- Improved quota diagnostics by comparing rolling 24-hour usage with estimated cycle usage.
+- Improved Counter Driver timeout recovery reporting and kept confirmed messages separate from observed HTTP successes.
+- Added privacy-safe layout shift observations and capability reporting, including recent-input exclusions and the largest retained shift window per capture interval.
+- Fixed diagnostic export consistency by counting, summarizing and serializing the same retained database records in one read transaction.
+- Improved export error handling and clarified that retained-record consistency does not guarantee complete recording coverage.
+
 ## 0.1.18
 - Fixed Counter Driver report totals for send attempts, confirmed generations, retries and maintenance reloads, including older recordings.
 - Improved analysis of large Counter Driver runs and kept automatic attempts, manual actions, rate limits and confirmed generations separate.

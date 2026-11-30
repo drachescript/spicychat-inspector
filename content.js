@@ -1,8 +1,8 @@
 (() => {
   // Static source stamp: never call the runtime manifest API from an injected
   // page script. The runtime API can disappear after a hot extension reload.
-  const INSPECTOR_VERSION = '0.1.18';
-  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.18-sct-20261128-r1';
+  const INSPECTOR_VERSION = '0.1.19';
+  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.19-20261130-r2';
   const PAGE_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   // The main collector and the additive Driver-support probe are two IIFEs in
   // the same content-script world. Link their shutdowns by this *instance-local*
@@ -58,6 +58,7 @@
   let domStats = makeDomStats();
   let domTimer = null;
   let perfObservers = [];
+  let layoutCaptureEpoch = 0;
   const seenPerformanceEntries = {
     resource: new Set(),
     'long-task': new Set(),
@@ -3126,9 +3127,46 @@ function quotaGenerationMetadata(v){
     } catch (_) {}
   }
 
+  // Observe only new top-document entries during this recording interval.
+  // Never inspect layout-shift sources: their nodes/rectangles are unnecessary.
+  function startLayoutShiftObserver() {
+    const layoutEpoch = ++layoutCaptureEpoch;
+    const capability = status => emit({type:'performance',subtype:'layout-shift-capability',
+      layoutEpoch,status,scope:'top-document',buffered:false});
+    if (!window.PerformanceObserver || !PerformanceObserver.supportedEntryTypes?.includes('layout-shift')) {
+      capability('unsupported'); return;
+    }
+    let observer;
+    try {
+      const startedAt = performance.now();
+      observer = new PerformanceObserver((list, _observer, options) => {
+        if (!settings?.recording || !settings?.capturePerformance || layoutEpoch !== layoutCaptureEpoch) return;
+        const rows = list.getEntries();
+        const entries = [];
+        let omitted = 0;
+        for (const e of rows) {
+          if (entries.length >= 128 || !Number.isFinite(e.startTime) || e.startTime < startedAt ||
+              !Number.isFinite(e.value) || e.value < 0 || typeof e.hadRecentInput !== 'boolean') { omitted++; continue; }
+          entries.push({startTimeMs:e.startTime,shiftValue:e.value,hadRecentInput:e.hadRecentInput});
+        }
+        const browserReportedDrops = Number.isSafeInteger(options?.droppedEntriesCount) && options.droppedEntriesCount >= 0 ? options.droppedEntriesCount : null;
+        if (rows.length || browserReportedDrops > 0) emit({type:'performance',subtype:'layout-shift-batch',
+          layoutEpoch,entries,observedEntries:rows.length,omittedEntries:omitted,browserReportedDrops});
+      });
+      observer.observe({type:'layout-shift',buffered:false});
+      perfObservers.push(observer);
+      capability('active');
+    } catch (_) {
+      try { observer?.disconnect(); } catch (_) {}
+      capability('observer-failed');
+    }
+  }
+
   function startPerformanceObservers() {
     stopPerformanceObservers();
-    if (!settings?.recording || !settings?.capturePerformance || !window.PerformanceObserver) return;
+    if (!settings?.recording || !settings?.capturePerformance) return;
+    startLayoutShiftObserver();
+    if (!window.PerformanceObserver) return;
     configureResourceTimingBuffer();
     if (IS_MOBILE_LIGHTWEIGHT) {
       const supported = PerformanceObserver.supportedEntryTypes || [];
@@ -3228,7 +3266,7 @@ function quotaGenerationMetadata(v){
       if (nav && !navigationCaptured) { navigationCaptured = true; emit({ type: 'performance', subtype: 'navigation', durationMs: Math.round(nav.duration * 10) / 10, domContentLoadedMs: Math.round(nav.domContentLoadedEventEnd * 10) / 10, loadMs: Math.round(nav.loadEventEnd * 10) / 10, transferSize: nav.transferSize || 0, encodedBodySize: nav.encodedBodySize || 0, decodedBodySize: nav.decodedBodySize || 0, protocol: nav.nextHopProtocol || null, interaction: interactionState() }); }
     } catch (_) {}
   }
-  function stopPerformanceObservers() { for (const o of perfObservers) try { o.disconnect(); } catch (_) {} perfObservers = []; }
+  function stopPerformanceObservers() { layoutCaptureEpoch++; for (const o of perfObservers) try { o.disconnect(); } catch (_) {} perfObservers = []; }
 
   function installErrorCapture() {
     if (errorCaptureInstalled) return;
@@ -3655,8 +3693,8 @@ function quotaGenerationMetadata(v){
   })();
   // Share the main collector's immutable source stamp; do not access runtime
   // manifest APIs from the Driver-support content-script probe.
-  const inspectorVersion = contentLifetime?.version || '0.1.18';
-  const inspectorBuildId = contentLifetime?.buildId || 'sci-content-0.1.18-sct-20261128-r1';
+  const inspectorVersion = contentLifetime?.version || '0.1.19';
+  const inspectorBuildId = contentLifetime?.buildId || 'sci-content-0.1.19-20261130-r2';
 
   function stopStaleHeartbeat() {
     if (stopped) return;

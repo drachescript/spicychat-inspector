@@ -1328,7 +1328,58 @@ function buildQolOptionsDiagnostics(events) {
   return {observed,timed,groups:[...groups.values()].sort((a,b)=>b.maxMs-a.maxMs).slice(0,30),slowExamples:examples,
     interpretation:'Forwarded QoL Settings telemetry only. Versions are reported per event or left unknown; relay tab identity is not a Settings startup measurement. Storage callback wait, paged reads and render wall times are separate observations; overlapping parent reads and child paging must not be added. Missing timings are not zero, and elapsed time is not CPU time.'};
 }
+// Report only retained top-document shift observations. This is not full-page
+// Web Vitals CLS: earlier entries, iframe shifts, recording gaps and pruned
+// evidence are outside the scope of this collector.
+function buildLayoutShiftDiagnostics(events) {
+  const scopes = new Map();
+  let invalidBatches=0;
+  for (const e of events) {
+    if (e.type !== 'performance' || !['layout-shift-capability','layout-shift-batch'].includes(e.subtype)) continue;
+    if (!e.pageId || !Number.isSafeInteger(e.layoutEpoch) || e.layoutEpoch < 1) {invalidBatches++; continue;}
+    const key=JSON.stringify([e.pageId,e.layoutEpoch]);
+    let row=scopes.get(key);
+    if (!row) {row={pageId:e.pageId,layoutEpoch:e.layoutEpoch,capability:'not-observed',entries:[],omittedEntries:0,browserDropReports:0,maxBrowserReportedDrops:null};scopes.set(key,row);}
+    if (e.subtype==='layout-shift-capability') {
+      if (['active','unsupported','observer-failed'].includes(e.status)) row.capability=e.status;
+      continue;
+    }
+    const entries=Array.isArray(e.entries)?e.entries:[];
+    for (const v of entries) {
+      if (Number.isFinite(v?.startTimeMs)&&v.startTimeMs>=0&&Number.isFinite(v.shiftValue)&&v.shiftValue>=0&&typeof v.hadRecentInput==='boolean') row.entries.push(v);
+      else row.omittedEntries++;
+    }
+    if (Number.isSafeInteger(e.omittedEntries)&&e.omittedEntries>=0) row.omittedEntries+=e.omittedEntries;
+    if (Number.isSafeInteger(e.browserReportedDrops)&&e.browserReportedDrops>=0) {
+      row.browserDropReports++;
+      row.maxBrowserReportedDrops=Math.max(row.maxBrowserReportedDrops??0,e.browserReportedDrops);
+    }
+  }
+  let retainedEntries=0, excludedRecentInput=0, omittedEntries=0, maxObservedWindow=null;
+  const rows=[];
+  const capabilities={active:0,unsupported:0,'observer-failed':0,'not-observed':0};
+  for (const row of scopes.values()) {
+    capabilities[row.capability]++;
+    const sorted=row.entries.sort((a,b)=>a.startTimeMs-b.startTimeMs);
+    let first=null,last=null,sum=0,max=null,excluded=0;
+    for (const e of sorted) {
+      if(e.hadRecentInput){excluded++;continue;}
+      if(first===null||e.startTimeMs-last>=1000||e.startTimeMs-first>=5000){first=e.startTimeMs;sum=0;}
+      sum+=e.shiftValue; last=e.startTimeMs; max=Math.max(max??0,sum);
+    }
+    retainedEntries+=sorted.length;excludedRecentInput+=excluded;omittedEntries+=row.omittedEntries;
+    if(max!==null)maxObservedWindow=Math.max(maxObservedWindow??0,max);
+    const {entries,...rest}=row;
+    rows.push({...rest,retainedEntries:sorted.length,excludedRecentInput:excluded,maxObservedWindow:max});
+  }
+  return {captureScopes:scopes.size,capabilities,retainedEntries,excludedRecentInput,omittedEntries,invalidBatches,maxObservedWindow,
+    largestObservedWindows:rows.sort((a,b)=>(b.maxObservedWindow??-1)-(a.maxObservedWindow??-1)).slice(0,30),
+    scope:'retained top-document observations per capture interval; excludes recent-input shifts; not full-page CLS',
+    note:'No retained shift entries is not proof of zero shifts. Browser support, sampling, recording gaps, iframe exclusion and retention limit coverage. Browser drop reports are not summed because their counter scope may vary.'};
+}
+
 function compactVersionProjection(e) {
+  if (e.type==='performance' && ['layout-shift-capability','layout-shift-batch'].includes(e.subtype)) return {type:e.type,subtype:e.subtype,ts:e.ts,pageId:e.pageId,layoutEpoch:e.layoutEpoch,status:e.status,entries:e.entries,observedEntries:e.observedEntries,omittedEntries:e.omittedEntries,browserReportedDrops:e.browserReportedDrops};
   if(e.type==='research')return researchProjection(e);
   if (e.type === 'qol') return decorateCompactProjection(e, {
     type:e.type, subtype:e.subtype, ts:e.ts, sourceTs:e.sourceTs, receivedAt:e.receivedAt, pageId:e.pageId, tabId:e.tabId, pageUrl:e.pageUrl||e.url,
@@ -1349,6 +1400,8 @@ function compactVersionProjection(e) {
       waiting:e.payload.waiting, examined:e.payload.examined,
       ...(e.feature==='lorebook-import'?compactLoreJobPayload(e):{}),
       ...(e.feature==='generation-quota'?(quotaGenerationMetadata(e.payload)||{}):{}),
+      ...(e.feature==='quick-dislike'?{elapsedMs:e.payload.elapsedMs,backgroundSeq:e.payload.backgroundSeq,backgroundTs:e.payload.backgroundTs}:{}),
+      ...(e.feature==='research-export'?{...compactResearchRunPayload(e),operation:e.payload.operation,meta:{phases:compactResearchRunPayload(e).phases,verifiedParts:compactResearchRunPayload(e).verifiedParts}}:{}),
       ...(/^(?:chat-export|chat-export-job|chat-export-manager)$/.test(e.feature||'') ? Object.fromEntries(['pages','expectedCount','rawUniqueCount','duplicateRawRows','missingRawIds','filteredCount','elapsedMs','requestMs','networkMs','retries','authRefreshes','checkpointMs','reusedMessages','newMessages','compressionMs','serializationMs'].filter(k=>typeof e.payload[k]==='number'&&Number.isFinite(e.payload[k])&&e.payload[k]>=0).map(k=>[k,e.payload[k]])) : {})
     } : undefined)
   });
@@ -1411,28 +1464,42 @@ function compactVersionProjection(e) {
   return null;
 }
 
-async function scanFullCaptureVersionSummary(db, total, button) {
-  const projected = [];
-  let firstTs = null, lastTs = null, scanned = 0;
-  await new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE, 'readonly');
-    const store = tx.objectStore(STORE);
-    const source = store.indexNames.contains('ts') ? store.index('ts') : store;
-    const req = source.openCursor();
-    req.onsuccess = () => {
-      const cursor = req.result;
-      if (!cursor) return;
-      const e = cursor.value || {};
-      if (Number.isFinite(e.ts)) { firstTs = firstTs == null ? e.ts : Math.min(firstTs,e.ts); lastTs = lastTs == null ? e.ts : Math.max(lastTs,e.ts); }
-      const p = compactVersionProjection(e); if (p) projected.push(p);
-      scanned++; if (button && (scanned % 1000 === 0 || scanned === total)) button.textContent = `Scanning diagnostics ${scanned.toLocaleString()} / ${total.toLocaleString()}…`;
-      cursor.continue();
+// Count, project and serialize the exact same retained records from one IDB
+// cursor transaction. New writes/pruning cannot cause mismatched export scopes.
+async function readExportSnapshot(db, button, pseudonymize) {
+  const projected=[], eventParts=[];
+  let firstTs=null,lastTs=null,scanned=0;
+  await new Promise((resolve,reject)=>{
+    const tx=db.transaction(STORE,'readonly');
+    const store=tx.objectStore(STORE);
+    const source=store.indexNames.contains('ts')?store.index('ts'):store;
+    const req=source.openCursor();
+    let cursorError=null;
+    req.onsuccess=()=>{
+      try {
+        const cursor=req.result;
+        if(!cursor)return;
+        const e=cursor.value||{};
+        if(Number.isFinite(e.ts)){firstTs=firstTs==null?e.ts:Math.min(firstTs,e.ts);lastTs=lastTs==null?e.ts:Math.max(lastTs,e.ts);}
+        const p=compactVersionProjection(e);if(p)projected.push(p);
+        const json=JSON.stringify(pseudonymize(sanitizeEventForExport(e)));
+        eventParts.push(scanned?',':'',json);
+        scanned++;
+        if(button&&scanned%500===0)button.textContent=`Reading ${scanned.toLocaleString()} events…`;
+        cursor.continue();
+      } catch(error) {cursorError=error;try{tx.abort();}catch(_){reject(error);}}
     };
-    tx.oncomplete = resolve;
-    tx.onerror = () => reject(tx.error);
+    req.onerror=()=>reject(req.error||new Error('Inspector export cursor failed.'));
+    tx.oncomplete=()=>cursorError?reject(cursorError):resolve();
+    tx.onerror=()=>reject(cursorError||tx.error||new Error('Inspector export transaction failed.'));
+    tx.onabort=()=>reject(cursorError||tx.error||new Error('Inspector export transaction aborted.'));
   });
+  return {projected,eventParts,firstTs,lastTs,scanned};
+}
+
+function summarizeExportSnapshot({projected,firstTs,lastTs,scanned:total}) {
   const summary = buildSummary(projected, {firstTs,lastTs});
-  return { eventCount: total, firstTs, lastTs, durationMs: firstTs != null && lastTs != null ? Math.max(0,lastTs-firstTs) : 0, ...buildVersionDiagnostics(projected), quickDislike: summary.quickDislike, recommendationFeedback: summary.recommendationFeedback, nativeCharacterRating:summary.nativeCharacterRating, feedbackTransactionTimeline:summary.feedbackTransactionTimeline, apiEndpointInventory:summary.apiEndpointInventory, nativeMemoryProbe:summary.nativeMemoryProbe, messageBookmarkDiagnostics:summary.messageBookmarkDiagnostics, pageStartupSessions:summary.pageStartupSessions, pageStartupCost:summary.pageStartupCost, pageSessionComparison:summary.pageSessionComparison, lorebookOperations:summary.lorebookOperations, lorebookImportResearch:summary.lorebookImportResearch, generationQuotaResearch:summary.generationQuotaResearch, chatExportResearch:summary.chatExportResearch, favoritesCoverage:summary.favoritesCoverage, inspectorWorkerActivity:summary.inspectorWorkerActivity, qolTraceAvailability:summary.qolTraceAvailability,     rateLimits:summary.rateLimits, researchExport:summary.researchExport, captureConfidence:summary.captureConfidence, performanceByContext:summary.performanceByContext, domRepetition:summary.domRepetition, messageRemountPressure:summary.messageRemountPressure, diagnosticConsistencyWarnings: summary.diagnosticConsistencyWarnings, listingRefill: buildListingRefillDiagnostics(projected), captureHealth: summary.captureHealth, scrollAndInput: summary.scrollAndInput, longTaskAttribution: summary.longTaskAttribution, generationRender: buildGenerationRenderDiagnostics(projected), recentPerformance: buildRecentPerformanceComparison(projected), pageHotspots: buildPageInstanceHotspots(projected), pagePressureGrowth: buildPagePressureGrowthDiagnostics(projected), autoLagSpikes: projected.filter(e=>e.type==='performance'&&e.subtype==='auto-lag-spike').length, summary };
+  return { eventCount: total, firstTs, lastTs, durationMs: firstTs != null && lastTs != null ? Math.max(0,lastTs-firstTs) : 0, ...buildVersionDiagnostics(projected), quickDislike: summary.quickDislike, recommendationFeedback: summary.recommendationFeedback, nativeCharacterRating:summary.nativeCharacterRating, feedbackTransactionTimeline:summary.feedbackTransactionTimeline, apiEndpointInventory:summary.apiEndpointInventory, nativeMemoryProbe:summary.nativeMemoryProbe, messageBookmarkDiagnostics:summary.messageBookmarkDiagnostics, pageStartupSessions:summary.pageStartupSessions, pageStartupCost:summary.pageStartupCost, pageSessionComparison:summary.pageSessionComparison, lorebookOperations:summary.lorebookOperations, lorebookImportResearch:summary.lorebookImportResearch, generationQuotaResearch:summary.generationQuotaResearch, chatExportResearch:summary.chatExportResearch, favoritesCoverage:summary.favoritesCoverage, inspectorWorkerActivity:summary.inspectorWorkerActivity, qolTraceAvailability:summary.qolTraceAvailability,     rateLimits:summary.rateLimits, researchExport:summary.researchExport, captureConfidence:summary.captureConfidence, performanceByContext:summary.performanceByContext, domRepetition:summary.domRepetition, messageRemountPressure:summary.messageRemountPressure, diagnosticConsistencyWarnings: summary.diagnosticConsistencyWarnings, listingRefill: buildListingRefillDiagnostics(projected), captureHealth: summary.captureHealth, scrollAndInput: summary.scrollAndInput, layoutShiftDiagnostics:summary.layoutShiftDiagnostics, longTaskAttribution: summary.longTaskAttribution, generationRender: buildGenerationRenderDiagnostics(projected), recentPerformance: buildRecentPerformanceComparison(projected), pageHotspots: buildPageInstanceHotspots(projected), pagePressureGrowth: buildPagePressureGrowthDiagnostics(projected), autoLagSpikes: projected.filter(e=>e.type==='performance'&&e.subtype==='auto-lag-spike').length, summary };
 }
 
 
@@ -1846,7 +1913,13 @@ function buildCounterDriverDiagnostics(events) {
       sameRequestFingerprint:!!(a.requestFingerprint && a.requestFingerprint===b.requestFingerprint)});
   }
 
+  const timeoutMarkers=logical.filter(e=>isCounterMarker(e,'counter-response-timeout','response-timeout'));
+  const confirmationByNumber=new Map();for(const c of confirms){const n=Number(c.driverNumber);if(Number.isInteger(n)&&n>0)confirmationByNumber.set(n,Math.max(confirmationByNumber.get(n)||0,eventTs(c)));}
+  const laterConfirmedTimeouts=timeoutMarkers.filter(e=>(confirmationByNumber.get(Number(e.driverNumber))||0)>eventTs(e)).length;
   return {
+    responseTimeouts:timeoutMarkers.length, laterConfirmedTimeouts, timeoutWithoutLaterConfirmation:timeoutMarkers.length-laterConfirmedTimeouts,
+    confirmationHttpDifference:confirms.length?new Set(confirmNums).size-observedChat200:null,
+    confirmationHttpNote:'Driver-confirmed unique numbers and captured HTTP successes are independent coverage measurements, not an exact per-request reconciliation. A later confirmation is not proof that a new generation was sent.',
     rawEvents: raw.length,
     observedChat200, observedChat429:observedChat429.length,
     recentChat429:observedChat429.slice(-12), closeLimitPairs:closeLimitPairs.slice(-12),
@@ -3212,7 +3285,7 @@ function buildQuotaTrackerDiagnostics(events,rows){
   }
   const comparison=buildQuotaWitnessComparisons(witnesses,rows,gapsByTab,timesByTab,successByScope,conversationTimes,candidatesByScope,firstByTabTier,firstByConversation,lower);
   const ui=comparison.recent;
-  return {qolGenerationTypeCorrelation:{matchedResponses:matched,conflictingCandidates:conflicts,ambiguousCandidates:ambiguous,successfulQolReportedTypes:qolTypes,note:'Unique reciprocal document/status/time match; adjacent millisecond requires matching request start. QoL labels are independent observations, not additional generations.'},quotaWitnessCount:witnesses.length,recentQuotaWitnesses:ui,quotaStateValidation:comparison.totals,quotaCycleTransitions:comparison.cycleTransitions,quotaComparisonNote:comparison.note,driverLinkLatest:[...links.values()].sort((a,b)=>a.ts-b.ts).slice(-30).map(({ts,tabId,linkCounts})=>({ts,tabId,linkCounts})),storedDeliveryTests:tests.length,recentDeliveryTests:tests.sort((a,b)=>a.ts-b.ts).slice(-20).map(({ts,tabId,receiptRef})=>({ts,tabId,receiptRef})),structuredDriverMarkerRefs:{unique:driverRefs.size,repeated:repeatedDriverRefs,conflicting:conflictingDriverRefs},coverageGaps:{gapCount,recent:gaps.sort((a,b)=>b.durationMs-a.durationMs).slice(0,50),thresholdMs:1800000,source:'page lifecycle, pressure and native generation observations'},conversationCycleCandidates:{scopes:conversationRows.size,candidateCount:candidates.length,recent:candidates.sort((a,b)=>a.anchorTs-b.anchorTs).slice(-50),note:'Same explicit conversation route and tier across documents/tabs, never verified account identity. Candidate anchor requires at least tier-ceiling observed successes before a 429; later smaller recovery does not replace anchor. Only a descriptive support-reference deadline, not server state or a complete quota-cycle classification.'},note:'UI samples and QoL-reported state are not server data. Same conversation and tier do not establish account identity; do not merge unrelated conversations. Gaps mean no selected retained observations in a tab, not proven suspension. No automatic quota reset or countdown inferred.'};
+  return {countComparison:buildQuotaCountComparison(witnesses),qolGenerationTypeCorrelation:{matchedResponses:matched,conflictingCandidates:conflicts,ambiguousCandidates:ambiguous,successfulQolReportedTypes:qolTypes,note:'Unique reciprocal document/status/time match; adjacent millisecond requires matching request start. QoL labels are independent observations, not additional generations.'},quotaWitnessCount:witnesses.length,recentQuotaWitnesses:ui,quotaStateValidation:comparison.totals,quotaCycleTransitions:comparison.cycleTransitions,quotaComparisonNote:comparison.note,driverLinkLatest:[...links.values()].sort((a,b)=>a.ts-b.ts).slice(-30).map(({ts,tabId,linkCounts})=>({ts,tabId,linkCounts})),storedDeliveryTests:tests.length,recentDeliveryTests:tests.sort((a,b)=>a.ts-b.ts).slice(-20).map(({ts,tabId,receiptRef})=>({ts,tabId,receiptRef})),structuredDriverMarkerRefs:{unique:driverRefs.size,repeated:repeatedDriverRefs,conflicting:conflictingDriverRefs},coverageGaps:{gapCount,recent:gaps.sort((a,b)=>b.durationMs-a.durationMs).slice(0,50),thresholdMs:1800000,source:'page lifecycle, pressure and native generation observations'},conversationCycleCandidates:{scopes:conversationRows.size,candidateCount:candidates.length,recent:candidates.sort((a,b)=>a.anchorTs-b.anchorTs).slice(-50),note:'Same explicit conversation route and tier across documents/tabs, never verified account identity. Candidate anchor requires at least tier-ceiling observed successes before a 429; later smaller recovery does not replace anchor. Only a descriptive support-reference deadline, not server state or a complete quota-cycle classification.'},note:'UI samples and QoL-reported state are not server data. Same conversation and tier do not establish account identity; do not merge unrelated conversations. Gaps mean no selected retained observations in a tab, not proven suspension. No automatic quota reset or countdown inferred.'};
 }
 function buildGenerationQuotaResearch(events,captureBounds=null){
   const rows=[],seen=new Set(),requests=new Map();let first=null,last=null;
@@ -3462,6 +3535,63 @@ function isResearchExportEvent(e) {
   try { const u = new URL(url); const flag=u.searchParams.get('ds-research-export'); return u.pathname === '/chats' && (flag === '1' || flag === '[REDACTED]'); }
   catch (_) { return /(?:\?|&)ds-research-export=(?:1|\[REDACTED\])(?:&|$)/.test(url) && /\/chats/.test(url); }
 }
+
+// Report-only telemetry. Do not interpret a missing worker or terminal marker as failure.
+function diagnosticNumber(v) { return typeof v==='number' && Number.isFinite(v) && v>=0 ? v : null; }
+function compactResearchRunPayload(e) {
+  const p=e.payload||{}, out={};
+  const reasons=['explicit-fresh-export','resume-or-rebuild-export'];
+  if(reasons.includes(p.reason))out.reason=p.reason;
+  for(const k of ['durationMs','launchWaitMs','selectedConversations','queuedConversations','skippedFromQueue','olderAudits','githubSummaries'])if(diagnosticNumber(p[k])!==null)out[k]=p[k];
+  if(['completed','failed','cancelled','aborted','paused','success'].includes(p.outcome))out.outcome=p.outcome;
+  if(typeof p.id==='string'&&/^op-[a-z0-9-]{1,32}$/i.test(p.id))out.id=p.id;
+  const phaseNames=['launchToRun','downloadPermission','exportDbOpen','checkpointDispatchSync','checkpointRead','selectionCheckpointRead','checkpointWrite','discovery','incrementalIndexRead','githubResearchIndexRead','startupBeforeHistory','historyParsing','historyReadTotal','memoryParsing','memoryReadTotal','characterReadTotal','worker-serialization','worker-encoding','worker-compression','worker-crc32','worker-zipAssembly','storyStateIndex','linkedLorebookRead'];
+  const phases=p.meta?.phases||p.phases||{};out.phases={};
+  for(const k of phaseNames){const v=phases[k];if(!v||typeof v!=='object')continue;const row={};for(const f of ['wallMs','count','calls','maxWallMs'])if(diagnosticNumber(v[f])!==null)row[f]=v[f];if(Object.keys(row).length)out.phases[k]=row;}
+  out.counts={};for(const k of ['scanned','changed','skipped'])if(diagnosticNumber(p.counts?.[k])!==null)out.counts[k]=p.counts[k];
+  if(diagnosticNumber(p.meta?.verifiedParts)!==null)out.verifiedParts=p.meta.verifiedParts;
+  return out;
+}
+function buildResearchRunDiagnostics(events) {
+  const runs=[], active=new Map(), seen=new Set();let unmatchedStartup=0,unmatchedEnd=0;
+  for(const e of events){if(e.type!=='qol'||e.feature!=='research-export'||!['operation-start','startup-ready','operation-end'].includes(e.subtype))continue;
+    const raw=e.payload||{}, p=compactResearchRunPayload(e), op=e.operationId||p.id, ts=eventTs(e);
+    if((e.operation||raw.operation)!=='run-resumable-archive')continue;
+    if(!e.pageId)continue;
+    const dedup=JSON.stringify([e.pageId,e.subtype,op||null,ts]);if(seen.has(dedup))continue;seen.add(dedup);
+    const key=JSON.stringify([e.pageId,op]);
+    if(e.subtype==='operation-start'){if(!op||active.has(key))continue;const row={startTs:ts,endTs:null,mode:p.reason||'unknown',outcome:'terminal-not-observed',startup:null,completion:null};runs.push(row);active.set(key,row);}
+    else if(e.subtype==='startup-ready'){const candidates=[...active.entries()].filter(([k,v])=>JSON.parse(k)[0]===e.pageId&&!v.startup&&v.startTs<=ts);if(candidates.length!==1){unmatchedStartup++;continue;}candidates[0][1].startup={ts,...p};}
+    else {const row=active.get(key);if(!row){unmatchedEnd++;continue;}row.endTs=ts;row.outcome=p.outcome||(['completed','failed','cancelled','aborted','paused','success'].includes(e.outcome)?e.outcome:'unknown');row.completion={durationMs:diagnosticNumber(e.durationMs),...p};active.delete(key);}
+  }
+  const outcomes={};for(const r of runs)outcomes[r.outcome]=(outcomes[r.outcome]||0)+1;
+  return {runs:runs.length,outcomes,unmatchedStartup,unmatchedEnd,recent:runs.slice(-20),note:'QoL-reported wall times may overlap and include network/storage waits. A missing terminal marker is not proof of interruption or failure. Cache reuse counts require explicit telemetry or archive manifest evidence; faster discovery alone does not establish a cache hit.'};
+}
+function buildDislikeFailureDiagnostics(events) {
+  const workers=[], posts=new Map(), failures=[], seen=new Set(), reasons={};
+  for(const e of events){if(e.type==='lifecycle'&&e.subtype==='page-start'&&e.pageId&&isQuickDislikePageUrl(e.pageUrl||e.url||e.href))workers.push({pageId:e.pageId,ts:eventTs(e)});
+    if(e.type==='network'&&e.browserObserver===true&&e.subtype==='browser-rating-response'&&String(e.method).toUpperCase()==='POST'&&e.pageId){const list=posts.get(e.pageId)||[];list.push({ts:eventTs(e),status:e.status});posts.set(e.pageId,list);}
+    if(e.type!=='qol'||e.feature!=='quick-dislike'||e.subtype!=='quickdislikefailed')continue;
+    const p=e.payload||{}, ts=eventTs(e), key=JSON.stringify([e.pageId,p.backgroundSeq??e.traceSeq??null,p.backgroundTs??ts]);if(seen.has(key))continue;seen.add(key);
+    const status=p.status??e.status;const reason=['rating-button-not-found','rating-timeout','rating-request-failed','unavailable','timeout'].includes(status)?status:'other-or-unreported';
+    const elapsedMs=diagnosticNumber(p.elapsedMs);reasons[reason]=(reasons[reason]||0)+1;failures.push({ts,reason,elapsedMs});
+  }
+  workers.sort((a,b)=>a.ts-b.ts);let uniqueWorkerCandidates=0,ambiguousWorkerCandidates=0,noWorkerCandidate=0,matchedWithoutObservedPost=0,matchedWithObservedPost=0;
+  for(const f of failures){const start=f.elapsedMs===null?null:f.ts-f.elapsedMs;const candidates=start===null?[]:workers.filter(w=>w.ts>=start-1000&&w.ts<=f.ts);if(candidates.length!==1){f.workerCorrelation=candidates.length?'ambiguous':'not-observed';if(candidates.length)ambiguousWorkerCandidates++;else noWorkerCandidate++;continue;}
+    uniqueWorkerCandidates++;const w=candidates[0], rows=(posts.get(w.pageId)||[]).filter(p=>p.ts>=w.ts&&p.ts<=f.ts);f.workerCorrelation='unique-temporal-candidate';f.observedRatingPosts=rows.length;f.observedRating2xx=rows.filter(p=>p.status>=200&&p.status<300).length;if(rows.length)matchedWithObservedPost++;else matchedWithoutObservedPost++;
+  }
+  return {reportedFailures:failures.length,byReason:reasons,controlDiscoveryFailures:reasons['rating-button-not-found']||0,uniqueWorkerCandidates,ambiguousWorkerCandidates,noWorkerCandidate,matchedWithoutObservedPost,matchedWithObservedPost,recent:failures.slice(-30),note:'Explicit QoL failure reports are independent of HTTP failures. Worker linkage is temporal only, not bot identity; missing observed POST is not proof that no request occurred.'};
+}
+function buildQuotaCountComparison(witnesses) {
+  const scopes=new Map();let samples=0,divergentSamples=0,flatOrFallingWhileCycleIncreases=0;
+  for(const w of witnesses){if(w.subtype!=='quota-state-observed')continue;const s=w.quotaState||{};if(!w.pageId||!s.cycleRef||!Number.isInteger(s.observed24hCount)||!Number.isInteger(s.estimatedCycleCount))continue;
+    const key=JSON.stringify([w.pageId,s.tier,s.cycleRef]), prior=scopes.get(key), row={ts:w.ts,rolling24h:s.observed24hCount,estimatedCycle:s.estimatedCycleCount,retainedGenerations:s.retainedGenerationCount??null,coverage:s.coverage??null};samples++;if(row.rolling24h!==row.estimatedCycle)divergentSamples++;
+    if(prior&&row.ts>prior.ts&&row.estimatedCycle>prior.estimatedCycle&&row.rolling24h<=prior.rolling24h)flatOrFallingWhileCycleIncreases++;
+    if(!prior||row.ts>=prior.ts)scopes.set(key,row);
+  }
+  return {samples,divergentSamples,flatOrFallingWhileCycleIncreases,recent:[...scopes.values()].sort((a,b)=>a.ts-b.ts).slice(-20),note:'Both values are QoL estimates, not server quota. A flat or falling rolling count can coexist with increasing cycle usage; these observations alone do not prove storage failure.'};
+}
+
 function buildResearchExportDiagnostics(events) {
   const pages = new Map();
   const entry = e => {
@@ -3502,7 +3632,7 @@ function buildResearchExportDiagnostics(events) {
   }
   const result=[...pages.values()].map(r=>({...r,longTaskMs:Math.round(r.longTaskMs*10)/10}));
   result.sort((a,b)=>b.worstLongTaskMs-a.worstLongTaskMs);
-  return {pages:result.length,progressMutations:result.reduce((n,r)=>n+r.progressMutations,0),
+  return {runDiagnostics:buildResearchRunDiagnostics(events),pages:result.length,progressMutations:result.reduce((n,r)=>n+r.progressMutations,0),
     legacyProgressPatternSamples:result.reduce((n,r)=>n+(r.legacyProgressPatternSamples||0),0),
     longTasks:result.reduce((n,r)=>n+r.longTasks,0),
     severeLongTasks:result.reduce((n,r)=>n+r.severeLongTasks,0),
@@ -3606,7 +3736,7 @@ function buildSummary(events, captureBounds = null) {
   const pageRoleIndex = buildPageRoleIndex(events);
   const recommendationFeedback = buildRecommendationFeedbackDiagnostics(events, pageRoleIndex);
   const nativeCharacterRating = buildNativeCharacterRatingDiagnostics(events);
-  const feedbackTransactionTimeline = buildFeedbackTransactionTimeline(events);
+  const feedbackTransactionTimeline = {...buildFeedbackTransactionTimeline(events),qolDislikeFailures:buildDislikeFailureDiagnostics(events)};
   const apiEndpointInventory = buildApiEndpointInventory(events);
   const messageRemountPressure = buildMessageRemountPressure(events);
   const nativeMemoryProbe = buildNativeMemoryProbeDiagnostics(events);
@@ -3944,6 +4074,7 @@ function buildSummary(events, captureBounds = null) {
     versionDiagnostics,
     captureHealth,
     scrollAndInput,
+    layoutShiftDiagnostics:buildLayoutShiftDiagnostics(events),
     longTaskAttribution,
     domSummary,
     longTaskInteraction: focusLong,
@@ -4040,6 +4171,7 @@ function renderOverview() {
   if(s.generationQuotaResearch?.observedResponses){const q=s.generationQuotaResearch;extra.push(`<div><strong>Generation quota research:</strong> ${q.successfulResponses} successful response(s) · ${q.rateLimitedResponses} HTTP 429 · observed rolling 24h peak ${q.windows['24h'].peak} · ${q.recoveryEpisodes.length} observed recovery episode(s). <em>Support-reported quota reference; local observations do not establish actual reset time or countdown.</em></div>`);}
   if(s.generationQuotaResearch?.tierResearch){const t=s.generationQuotaResearch.tierResearch;if(t.tierObservations||t.profileObservations||t.responsesWithKnownTier)extra.push(`<div><strong>Subscription tier evidence:</strong> ${t.responsesWithKnownTier} generation response(s) with observed tier · ${t.responsesWithoutKnownTier} unknown · ${t.knownLabelTransitions} observed label change(s) · ${t.profilesWithRole}/${t.profileObservations} profile response(s) with allowlisted role evidence · ${t.responseEvidenceCounts['conflicting-tier-evidence-at-response']||0} conflicting generation observation(s). Resolved profile tier evidence: ${Object.entries(t.resolvedProfileTierCounts||{}).map(([tier,n])=>`${esc(tier)} ×${n}`).join(' · ')||'not observed'}. <em>Role mapping is support-confirmed; actual account usage remains unknown.</em></div>`);}
   if(s.generationQuotaResearch?.captureAvailability){const a=s.generationQuotaResearch.captureAvailability;extra.push(`<div><strong>Quota observation coverage:</strong> native responses ${esc(a.generationResponses)} · QoL state ${esc(a.quotaSnapshots)} · quota button ${esc(a.quotaButton)}. <em>Server account usage unavailable; no observations do not mean zero usage.</em></div>`);}
+  if(s.generationQuotaResearch?.trackerDiagnostics?.countComparison?.samples){const c=s.generationQuotaResearch.trackerDiagnostics.countComparison;extra.push(`<div><strong>Quota rolling versus cycle:</strong> ${c.divergentSamples}/${c.samples} state samples differed · ${c.flatOrFallingWhileCycleIncreases} same-document transitions with cycle rising while rolling usage stayed flat or fell. <em>${esc(c.note)}</em></div>`);}
   if(s.generationQuotaResearch?.trackerDiagnostics){const d=s.generationQuotaResearch.trackerDiagnostics;extra.push(`<div><strong>Quota tracker witnesses:</strong> ${d.quotaWitnessCount} state/UI sample(s) · ${d.qolGenerationTypeCorrelation.matchedResponses} QoL/network matches · ${d.storedDeliveryTests} stored Driver delivery test(s) · ${d.coverageGaps.gapCount} tab observation gap(s) ≥30 min. Not authoritative account usage.</div>`);if(d.quotaStateValidation){const v=d.quotaStateValidation;extra.push(`<div><strong>Quota-state compatibility:</strong> ${v.stateSamples} state sample(s) · ${v.normalizedFields} normalized field(s) · ${v.unsupportedFields+v.invalidFields} rejected field(s) · ${v.pairedUiSamples} paired UI sample(s) · ${v.countMismatchCandidates+v.renderedCountMismatchCandidates} count mismatch candidate(s) · ${v.olderAnchorCandidates} older anchor candidate(s) · ${v.prematurePassedEstimateCandidates+v.expiredActiveEstimateCandidates} state/UI estimate mismatch candidate(s) · ${v.cycleRefChanges} cycle reference change(s) · ${v.manualEstimateResets} manual estimate reset(s). Older discarded values cannot be restored; local comparisons are not server quota evidence.</div>`);}}
   if(s.generationQuotaResearch?.targetedResearch?.validMarkerEvents){const r=s.generationQuotaResearch.targetedResearch;extra.push(`<div><strong>Targeted quota tests:</strong> ${r.validMarkerEvents} stored marker(s) · ${r.liveRuns} live run(s) · ${r.simulatedRuns} simulated run(s) · ${r.conflictingSequenceEvents} conflicting sequence(s). <em>Driver-reported evidence, not server-confirmed tests.</em></div>`);}
   if(s.lorebookImportResearch?.formResearch?.observations){const f=s.lorebookImportResearch.formResearch;extra.push(`<div><strong>Lorebook import form:</strong> ${f.observations} sampled states · ${f.saveClickEvents} observed Save clicks · ${f.formReplacements} sampled form/control replacements · ${f.formChangedBeforeSubmitTransitions} observed pre-submit interruptions. <em>Clicks do not prove successful submission.</em></div>`);}
@@ -4056,6 +4188,7 @@ function renderOverview() {
     const f=s.favoritesCoverage;
     extra.push(`<div><strong>Favorites search coverage:</strong> ${f.accountFavoriteCount!=null?`${f.accountFavoriteCount.toLocaleString()} latest observed saved IDs · `:''}${f.nativeRequestedIds.toLocaleString()} IDs in the largest observed native search${f.nativeIndexedFound!=null?` · ${f.nativeIndexedFound.toLocaleString()} indexed hits reported`:''}${f.notIncludedInNativeQuery!=null?` · ${f.notIncludedInNativeQuery.toLocaleString()} IDs not present in that native request`:''}${f.smallBatchSearchesObserved?` · ${f.smallBatchSearchesObserved} small-batch search(es) observed`:''}. <em>${esc(f.coverage)}</em></div>`);
   }
+  if(s.researchExport?.runDiagnostics?.runs){const d=s.researchExport.runDiagnostics;extra.push(`<div><strong>Research Export runs:</strong> ${d.runs} observed · ${Object.entries(d.outcomes).map(([k,v])=>`${esc(k)} ×${v}`).join(' · ')}. ${d.recent.slice(-4).map(r=>`${esc(r.mode)}: discovery ${r.startup?.phases?.discovery?.wallMs!=null?(r.startup.phases.discovery.wallMs/1000).toFixed(1)+'s':'not observed'}, ${esc(r.outcome)}`).join(' | ')}. <em>${esc(d.note)}</em></div>`);}
   if(s.researchExport?.pages){const r=s.researchExport;extra.push(`<div><strong>Research Export pressure:</strong> ${r.pages} exporter page(s) · ${r.progressMutations.toLocaleString()} processed progress updates${r.legacyProgressPatternSamples?` · ${r.legacyProgressPatternSamples.toLocaleString()} legacy PRE pattern samples`:''} · ${r.longTasks} Long Task(s), worst ${Math.round(r.worstLongTaskMs).toLocaleString()}ms${r.top[0]?.topFreezes?.[0]?` · last observed progress phase near worst freeze: ${esc(r.top[0].topFreezes[0].phase)}`:''}. <em>Progress stage is not CPU attribution; detailed page timelines are in the export. No new observers are used.</em></div>`);}
   if(s.qolTraceAvailability){const t=s.qolTraceAvailability;extra.push(`<div><strong>QoL trace availability:</strong> ${esc(t.state)} · ${t.configChecks} configuration checks (${t.enabledChecks} enabled, ${t.disabledChecks} disabled) · ${t.explicitTraceEvents} observed trace event(s)${t.latestLinkStatus?` · latest connection ${esc(t.latestLinkStatus)}`:''}. <em>${esc(t.recommendation)}</em></div>`);}
   if ((s.severeFreezeTimeline?.count || 0) > 0 && !s.qolTraceAvailability?.explicitTraceEvents) {
@@ -4075,6 +4208,7 @@ function renderOverview() {
     const x=s.nativeCharacterRating;
     extra.push(`<div><strong>Native characterRating:</strong> ${x.confirmedByBrowserObserver} browser-observed event response(s) · ${x.successes} HTTP 2xx · ${x.failures} error(s) · ${x.uniqueBotIds} bot ID(s). ${!x.confirmedByBrowserObserver && x.resourceTimingObservations ? `Resource Timing saw ${x.resourceTimingObservations} request(s), but their HTTP outcomes were not captured.` : ''} <em>This is separate from the Recombee negative rating; it is not evidence of QoL's saved-history state.</em></div>`);
   }
+  if(s.feedbackTransactionTimeline?.qolDislikeFailures?.reportedFailures){const f=s.feedbackTransactionTimeline.qolDislikeFailures;extra.push(`<div><strong>QoL Dislike failures:</strong> ${f.reportedFailures} reported · ${f.controlDiscoveryFailures} rating control not found · ${f.uniqueWorkerCandidates} unique temporal worker candidate(s), ${f.ambiguousWorkerCandidates} ambiguous · ${f.matchedWithoutObservedPost} candidate(s) without observed rating POST. <em>${esc(f.note)}</em></div>`);}
   if (s.feedbackTransactionTimeline?.ratingPosts || s.feedbackTransactionTimeline?.nativeEvents || s.feedbackTransactionTimeline?.preflights) {
     const f=s.feedbackTransactionTimeline;
     extra.push(`<div><strong>Feedback HTTP timeline:</strong> ${f.ratingHttp2xx}/${f.ratingPosts} Recombee POST(s) HTTP 2xx · ${f.ratingFailures} failed/aborted rating POST(s) · ${f.preflight401} CORS preflight 401(s) · ${f.nativeHttp2xx}/${f.nativeEvents} native characterRating event(s) HTTP 2xx · ${f.pairedNativeEvents} native event(s) with nearby successful same-bot rating · ${f.ratingFailThenSuccessBots} bot(s) with a failed-then-successful rating (${f.crossWorkerRetryBots} observed across worker tabs). ${f.repeatedNativeEventBots} bot(s) had repeated native event requests. ${f.repeatedSameValuePosts??0} consecutive same-value successful repeats (${f.crossTabSameValuePosts??0} across tabs); ${f.changedValuePosts??0} rating changes; ${f.unknownValueSuccesses??0} successful requests without a captured rating value. <em>Pairing is temporal; API acceptance does not verify the visible Dislike, and no saved feedback history is inferred.</em></div>`);
@@ -4136,6 +4270,7 @@ function renderOverview() {
     const close=d.closeLimitPairs?.length?` · ${d.closeLimitPairs.length} rate-limit pair(s) within two hours${d.closeLimitPairs.some(p=>p.sameRequestFingerprint)?' (at least one matching request fingerprint)':''}`:'';
     extra.push(`<div><strong>Counter Driver evidence gap:</strong> ${d.observedChat200.toLocaleString()} successful native chat POST response(s) and ${d.observedChat429} chat 429 response(s) were observed, but no Counter Driver state-transition markers arrived${close}. <em>This does not establish that Counter initiated these requests, nor confirm numbered progress, cooldowns or retries. If this was a Counter run, check that Driver telemetry is enabled and emitted while Inspector is recording.</em></div>`);
   }
+  if(s.counterDriver?.responseTimeouts){const d=s.counterDriver;extra.push(`<div><strong>Counter timeout recovery:</strong> ${d.responseTimeouts} timeout marker(s) · ${d.laterConfirmedTimeouts} with later same-number confirmation in this capture · ${d.timeoutWithoutLaterConfirmation} without. <em>${esc(d.confirmationHttpNote)}</em></div>`);}
   if (s.counterDriver?.logicalEvents) {
     const d=s.counterDriver;
     const retryText=d.retriedNumbers?.length?` · ${d.retriedNumbers.length} number(s) retried`:'';
@@ -4194,6 +4329,7 @@ function renderOverview() {
   if (s.captureHealth?.pressureSnapshots) extra.push(`<div><strong>Page pressure:</strong> ${s.captureHealth.pressureSnapshots} snapshot(s) · max ${s.captureHealth.maxDomElements.toLocaleString()} DOM element(s)${s.captureHealth.maxMountedMessages ? ` · max ${s.captureHealth.maxMountedMessages} mounted message(s)` : ''}${s.captureHealth.maxJsHeapUsedBytes ? ` · max JS heap ${formatBytes(s.captureHealth.maxJsHeapUsedBytes)}` : ''}${s.captureHealth.maxResourceEntries ? ` · max ${s.captureHealth.maxResourceEntries} Resource Timing entries` : ''}${s.captureHealth.resourceTimingBufferFullEvents ? ` · buffer-full events ${s.captureHealth.resourceTimingBufferFullEvents} · clear attempts ${s.captureHealth.resourceTimingBufferClearAttempts||0} / ${s.captureHealth.resourceTimingBufferClears||0} succeeded${s.captureHealth.resourceTimingBufferClearFailures ? ` / ${s.captureHealth.resourceTimingBufferClearFailures} failed` : ''}` : ''}${s.captureHealth.observerFastModeCallbacks ? ` · fast observer ${s.captureHealth.observerFastModeCallbacks} callback(s) / ${s.captureHealth.observerFastModeMutations.toLocaleString()} mutation(s)` : ''}.</div>`);
   if (s.captureHealth && (s.captureHealth.pageFreezes || s.captureHealth.pageResumes || s.captureHealth.discardedPageStarts)) extra.push(`<div><strong>Browser page lifecycle (not Long Tasks):</strong> freeze ${s.captureHealth.pageFreezes} · resume ${s.captureHealth.pageResumes} · discarded/reloaded starts ${s.captureHealth.discardedPageStarts} · pagehide ${s.captureHealth.pageHides} · pageshow ${s.captureHealth.pageShows}. <em>Page freeze is a browser lifecycle signal, not a measured multi-second main-thread stall.</em></div>`);
   if (s.longTaskAttribution?.longTasks) extra.push(`<div><strong>Long Task attribution candidates:</strong> ${s.longTaskAttribution.loafFrameOverlap} / ${s.longTaskAttribution.longTasks} tasks overlapped Long Animation Frames; ${s.longTaskAttribution.loafScriptCandidates} had at least one script-source category, ${s.longTaskAttribution.captureTimeQolOperationOverlap ?? s.longTaskAttribution.explicitQolOperationOverlap} had explicit capture-time QoL overlap markers. Export-time reconstruction: ${s.longTaskAttribution.reconstructedQolOperationOverlap == null ? 'unavailable (no usable operation spans or task intervals)' : `${s.longTaskAttribution.reconstructedQolOperationOverlap}/${s.longTaskAttribution.reconstructedQolTasksChecked} timestamped tasks overlapped recorded QoL spans`}. These are separate evidence layers, not additive or proof of causation.</div>`);
+  if (s.layoutShiftDiagnostics?.captureScopes) {const l=s.layoutShiftDiagnostics;extra.push(`<div><strong>Layout shifts (retained top-document observations, not full CLS):</strong> ${l.retainedEntries} entries · ${l.excludedRecentInput} recent-input exclusions · ${l.omittedEntries} omitted entries · largest observed window ${l.maxObservedWindow==null?'unavailable':l.maxObservedWindow.toFixed(4)} · ${l.capabilities.active} active / ${l.capabilities.unsupported} unsupported / ${l.capabilities['observer-failed']} failed capture intervals.</div>`);}
   if (s.scrollAndInput?.scrollWindows || s.scrollAndInput?.slowInputEvents) extra.push(`<div><strong>Scroll &amp; input:</strong> ${s.scrollAndInput.scrollWindows} human-input-correlated scroll window(s) · ${s.scrollAndInput.scrollFrameGapsOver100ms} sampled frame gap(s) &gt;100ms · ${s.scrollAndInput.scrollLinkedLongTasks} temporally overlapping Long Task(s) · ${s.scrollAndInput.slowInputEvents} slow Event Timing entry/entries. These are correlations, not causality.</div>`);
   if (s.generationRender?.count) extra.push(`<div><strong>Reply timing confidence:</strong> ${s.generationRender.repliesAlreadyPresentAtResponse||0} reply/replies already present at network observation; ${s.generationRender.verifiedPostResponseReplySamples||0} exact post-response reply node matches; ${s.generationRender.tentativeDomSignals||0} tentative DOM-change signals · ${s.generationRender.timingConfidence?.noResponseDomSignal||0} without a DOM signal · ${s.generationRender.timingConfidence?.delayedOrLimited||0} late/limited checks. None of these is a direct measurement of first visible text.</div>`);
   if (s.generationRender?.domMatchOutcomes?.length) extra.push(`<div><strong>Generation DOM checks:</strong> ${s.generationRender.domMatchOutcomes.slice(0,5).map(x=>`${esc(x.label)} (${x.count})`).join(' · ')}.</div>`);
@@ -4875,25 +5011,27 @@ async function exportJson() {
   const button = $('#export');
   const original = button.textContent;
   button.disabled = true;
+  let db=null;
   try {
-    const db = await openLocalDb();
-    const total = await new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE, 'readonly');
-      const req = tx.objectStore(STORE).count();
-      req.onsuccess = () => resolve(req.result || 0);
-      req.onerror = () => reject(req.error);
-    });
+    db = await openLocalDb();
     const version = chrome.runtime.getManifest().version;
     const shareSafe = $('#shareSafeExport')?.checked === true;
     const pseudonymize = shareSafe ? makeShareSafePseudonymizer() : x => x;
-    const fullCaptureVersions = sanitizeForExport(await scanFullCaptureVersionSummary(db, total, button));
-    const recentSampleSummary = buildSummary(sanitizeForExport(allEvents));
+    const recentSample=allEvents.slice();
+    button.textContent='Reading retained events…';
+    const snapshot=await readExportSnapshot(db,button,pseudonymize);
+    db.close(); db=null;
+    const total=snapshot.scanned;
+    button.textContent='Summarizing diagnostics…';
+    const fullCaptureVersions=sanitizeForExport(summarizeExportSnapshot(snapshot));
+    const recentSampleSummary=buildSummary(sanitizeForExport(recentSample));
     const meta = {
       exportedAt: new Date().toISOString(), extension: 'SpicyChat Inspector', version, shareSafePseudonymized:shareSafe,
       storedEvents: total,
+      exportSnapshot:{method:"single-readonly-cursor",retainedEvents:total,serializedEvents:total,scope:"retained records only; not recording completeness"},
       note: 'Defense-in-depth sanitization is applied at capture/storage and again during export. Sensitive network payloads are metadata-only by default: chat text/history, persona text, account/profile fields, character-authoring text, Rulebook instructions/descriptions/labels, image uploads, third-party payloads, Lorebook entry content/keywords and native Memory text are redacted while diagnostic counts/IDs/status/model fields and fingerprints are retained where useful. Confirmed first-message render timing excludes unverified DOM signals. Export reads IndexedDB directly and uses gzip when supported. DOM batches retain aggregate counts but only a compact representative sample. Attribution is evidence-based.',
-      summaryScope: 'full capture compact projection (not raw event count)', loadedSampleEvents: allEvents.length,
-      eventCountScopes:{storedEvents:total,fullProjectionEvents:fullCaptureVersions.summary?.totalEvents??null,recentLoadedSampleEvents:allEvents.length,projectionOmitsLowValueEvents:true},
+      summaryScope: 'full capture compact projection (not raw event count)', loadedSampleEvents: recentSample.length,
+      eventCountScopes:{storedEvents:total,fullProjectionEvents:fullCaptureVersions.summary?.totalEvents??null,recentLoadedSampleEvents:recentSample.length,projectionOmitsLowValueEvents:true},
       networkPrivacyPolicy: { chatText:'redacted', conversationHistory:'metadata-only', personaText:'metadata-only', accountProfile:'metadata-only', characterAuthoringText:'metadata-only', rulebookAuthoredText:'metadata-only', lorebookEntryContent:'redacted', lorebookEntryKeywords:'redacted', nativeMemoryContent:'redacted', urlQueryValues:'redacted', urlFragments:'redacted', imageUploads:'metadata-only', thirdPartyBodies:'metadata-only', typesenseSearch:'metadata-only (counts, no favorite IDs/hits)', retainedDiagnostics:['IDs where useful','status/error codes','model/inference settings','NSFW flags','timestamps','lengths/counts','fnv1a32 fingerprints'] },
       lorebookPrivacyPolicy: { entryContent: 'redacted', entryKeywords: 'redacted', retainedDiagnostics: ['IDs','names','versions','timestamps','lengths/counts','fnv1a32 fingerprints'], scope: 'SpicyChat /lorebooks API request/response bodies' },
       summary: fullCaptureVersions.summary,
@@ -4902,26 +5040,9 @@ async function exportJson() {
       fullCaptureVersions
     };
     const parts = ['{"meta":', JSON.stringify(pseudonymize(meta)), ',"events":['];
-    let exported = 0;
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE, 'readonly');
-      const store = tx.objectStore(STORE);
-      const source = store.indexNames.contains('ts') ? store.index('ts') : store;
-      const req = source.openCursor();
-      req.onsuccess = () => {
-        const cursor = req.result;
-        if (!cursor) return;
-        const safe = sanitizeEventForExport(cursor.value);
-        parts.push(exported ? ',' : '', JSON.stringify(pseudonymize(safe)));
-        exported++;
-        if (exported % 500 === 0 || exported === total) button.textContent = `Exporting ${exported.toLocaleString()} / ${total.toLocaleString()}…`;
-        cursor.continue();
-      };
-      tx.oncomplete = resolve;
-      tx.onerror = () => reject(tx.error);
-    });
+    // Avoid argument-spread limits on large recordings.
+    for(const part of snapshot.eventParts)parts.push(part);
     parts.push(']}');
-    db.close();
     button.textContent = 'Building file…';
     const rawBlob = new Blob(parts, { type: 'application/json' });
     let blob = rawBlob;
@@ -4939,6 +5060,7 @@ async function exportJson() {
     console.error('Inspector export failed', err);
     alert(`Export failed: ${err?.message || err}`);
   } finally {
+    if(db)try{db.close();}catch(_){}
     button.disabled = false;
     button.textContent = original;
   }
