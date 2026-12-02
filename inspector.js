@@ -1334,6 +1334,7 @@ function buildQolOptionsDiagnostics(events) {
 function buildLayoutShiftDiagnostics(events) {
   const scopes = new Map();
   let invalidBatches=0;
+  const pageEvents=new Map();for(const e of events){if(!e.pageId)continue;const a=pageEvents.get(e.pageId)||[];a.push(e);pageEvents.set(e.pageId,a);}for(const a of pageEvents.values())a.sort((a,b)=>eventTs(a)-eventTs(b));
   for (const e of events) {
     if (e.type !== 'performance' || !['layout-shift-capability','layout-shift-batch'].includes(e.subtype)) continue;
     if (!e.pageId || !Number.isSafeInteger(e.layoutEpoch) || e.layoutEpoch < 1) {invalidBatches++; continue;}
@@ -1346,7 +1347,7 @@ function buildLayoutShiftDiagnostics(events) {
     }
     const entries=Array.isArray(e.entries)?e.entries:[];
     for (const v of entries) {
-      if (Number.isFinite(v?.startTimeMs)&&v.startTimeMs>=0&&Number.isFinite(v.shiftValue)&&v.shiftValue>=0&&typeof v.hadRecentInput==='boolean') row.entries.push(v);
+      if (Number.isFinite(v?.startTimeMs)&&v.startTimeMs>=0&&Number.isFinite(v.shiftValue)&&v.shiftValue>=0&&typeof v.hadRecentInput==='boolean') row.entries.push({...v,receiptTs:eventTs(e),pageUrl:e.pageUrl||e.url});
       else row.omittedEntries++;
     }
     if (Number.isSafeInteger(e.omittedEntries)&&e.omittedEntries>=0) row.omittedEntries+=e.omittedEntries;
@@ -1361,16 +1362,23 @@ function buildLayoutShiftDiagnostics(events) {
   for (const row of scopes.values()) {
     capabilities[row.capability]++;
     const sorted=row.entries.sort((a,b)=>a.startTimeMs-b.startTimeMs);
-    let first=null,last=null,sum=0,max=null,excluded=0;
+    let first=null,last=null,sum=0,max=null,excluded=0,windowEntries=[],largest=[];
     for (const e of sorted) {
       if(e.hadRecentInput){excluded++;continue;}
-      if(first===null||e.startTimeMs-last>=1000||e.startTimeMs-first>=5000){first=e.startTimeMs;sum=0;}
-      sum+=e.shiftValue; last=e.startTimeMs; max=Math.max(max??0,sum);
+      if(first===null||e.startTimeMs-last>=1000||e.startTimeMs-first>=5000){first=e.startTimeMs;sum=0;windowEntries=[];}
+      sum+=e.shiftValue; last=e.startTimeMs;windowEntries.push(e);if(max===null||sum>max){max=sum;largest=windowEntries.slice();}
     }
     retainedEntries+=sorted.length;excludedRecentInput+=excluded;omittedEntries+=row.omittedEntries;
     if(max!==null)maxObservedWindow=Math.max(maxObservedWindow??0,max);
     const {entries,...rest}=row;
-    rows.push({...rest,retainedEntries:sorted.length,excludedRecentInput:excluded,maxObservedWindow:max});
+    let context=null;
+    if(largest.length){const absolute=largest.every(e=>Number.isFinite(e.entryStartTs)&&e.entryStartTs>0);
+      const t=largest.map(e=>absolute?e.entryStartTs:e.receiptTs).filter(v=>v>0);
+      if(t.length){const start=t.reduce((a,b)=>Math.min(a,b),Infinity),end=t.reduce((a,b)=>Math.max(a,b),-Infinity),near=rangeForSorted(pageEvents.get(row.pageId)||[],start-2000,end+2000);
+        const features={};for(const e of near){if(e.type!=='qol')continue;const k=safeQolAttributionLabel(e.feature)||'other';features[k]=(features[k]||0)+1;}
+        context={startTs:start,endTs:end,timingBasis:absolute?'entry-start':'batch-receipt-only',route:routeLabel(largest[0].pageUrl||''),nearbyQolFeatures:Object.entries(features).sort((a,b)=>b[1]-a[1]).slice(0,8).map(([feature,count])=>({feature,count})),nearbyLongTasks:near.filter(e=>e.type==='performance'&&e.subtype==='long-task').length,nearbyVisibilityChanges:near.filter(e=>e.type==='lifecycle'&&e.subtype==='visibility-change').length,note:'Nearby retained observations within ±2s; no causal attribution. Legacy batch receipt may be delayed.'};}
+    }
+    rows.push({...rest,retainedEntries:sorted.length,excludedRecentInput:excluded,maxObservedWindow:max,largestWindowContext:context});
   }
   return {captureScopes:scopes.size,capabilities,retainedEntries,excludedRecentInput,omittedEntries,invalidBatches,maxObservedWindow,
     largestObservedWindows:rows.sort((a,b)=>(b.maxObservedWindow??-1)-(a.maxObservedWindow??-1)).slice(0,30),
@@ -1379,7 +1387,7 @@ function buildLayoutShiftDiagnostics(events) {
 }
 
 function compactVersionProjection(e) {
-  if (e.type==='performance' && ['layout-shift-capability','layout-shift-batch'].includes(e.subtype)) return {type:e.type,subtype:e.subtype,ts:e.ts,pageId:e.pageId,layoutEpoch:e.layoutEpoch,status:e.status,entries:e.entries,observedEntries:e.observedEntries,omittedEntries:e.omittedEntries,browserReportedDrops:e.browserReportedDrops};
+  if (e.type==='performance' && ['layout-shift-capability','layout-shift-batch'].includes(e.subtype)) return {type:e.type,subtype:e.subtype,ts:e.ts,pageId:e.pageId,pageUrl:e.pageUrl||e.url,layoutEpoch:e.layoutEpoch,status:e.status,entries:e.entries,observedEntries:e.observedEntries,omittedEntries:e.omittedEntries,browserReportedDrops:e.browserReportedDrops};
   if(e.type==='research')return researchProjection(e);
   if (e.type === 'qol') return decorateCompactProjection(e, {
     type:e.type, subtype:e.subtype, ts:e.ts, sourceTs:e.sourceTs, receivedAt:e.receivedAt, pageId:e.pageId, tabId:e.tabId, pageUrl:e.pageUrl||e.url,
@@ -1399,7 +1407,7 @@ function compactVersionProjection(e) {
       created:e.payload.created, repaired:e.payload.repaired, reused:e.payload.reused,
       waiting:e.payload.waiting, examined:e.payload.examined,
       ...(e.feature==='lorebook-import'?compactLoreJobPayload(e):{}),
-      ...(e.feature==='generation-quota'?(quotaGenerationMetadata(e.payload)||{}):{}),
+      ...(e.feature==='generation-quota'?{...(quotaGenerationMetadata(e.payload)||{}),...compactQuotaDiagnosticPayload(e)}:{}),
       ...(e.feature==='quick-dislike'?{elapsedMs:e.payload.elapsedMs,backgroundSeq:e.payload.backgroundSeq,backgroundTs:e.payload.backgroundTs}:{}),
       ...(e.feature==='research-export'?{...compactResearchRunPayload(e),operation:e.payload.operation,meta:{phases:compactResearchRunPayload(e).phases,verifiedParts:compactResearchRunPayload(e).verifiedParts}}:{}),
       ...(/^(?:chat-export|chat-export-job|chat-export-manager)$/.test(e.feature||'') ? Object.fromEntries(['pages','expectedCount','rawUniqueCount','duplicateRawRows','missingRawIds','filteredCount','elapsedMs','requestMs','networkMs','retries','authRefreshes','checkpointMs','reusedMessages','newMessages','compressionMs','serializationMs'].filter(k=>typeof e.payload[k]==='number'&&Number.isFinite(e.payload[k])&&e.payload[k]>=0).map(k=>[k,e.payload[k]])) : {})
@@ -3128,6 +3136,44 @@ function quotaGenerationMetadata(v){
   if(!kind||!at||status===null||status>599)return null;
   return {kind,at,startedAt,status};
 }
+// Recovery counters are reported observations, not unique generation IDs or a quota ledger.
+function compactQuotaDiagnosticPayload(e){
+  const p=e.payload||{}, out={};
+  if(['generation-recovery','quota-storage-error'].includes(e.subtype)){
+    for(const k of ['backgroundSeq','backgroundTs','recovered','unverified','expired','pending','duplicate','matched']){const n=safeResearchCount(p[k]);if(n!==null)out[k]=n;}
+    if(typeof p.originalTimestampPreserved==='boolean')out.originalTimestampPreserved=p.originalTimestampPreserved;
+    if(typeof p.operation==='string'&&/^[a-z][a-z-]{0,39}$/.test(p.operation))out.operation=p.operation;
+  }
+  return out;
+}
+function buildQuotaRecoveryDiagnostics(events){
+  const seen=new Set(), byOperation={}, fields=['recovered','unverified','expired','pending','duplicate','matched'];
+  const positiveSamples=Object.fromEntries(fields.map(k=>[k,0])), maxReported=Object.fromEntries(fields.map(k=>[k,null]));
+  let recoveryMarkers=0, storageErrors=0, duplicateMarkers=0, timestampPreservedSamples=0;
+  const recent=[], storageErrorsByOperation={};
+  for(const e of events){
+    if(e.type!=='qol'||e.feature!=='generation-quota'||!['generation-recovery','quota-storage-error'].includes(e.subtype))continue;
+    const p=compactQuotaDiagnosticPayload(e), ts=eventTs(e), rawOp=p.operation||e.operation;
+    const operation=['pending','summary','read','write','reconcile','recover','recovered','unverified','expired','duplicate','matched','resolve','migration','network-confirmed'].includes(rawOp)?rawOp:'other-or-unreported';
+    const key=JSON.stringify(p.backgroundTs!=null&&p.backgroundSeq!=null?[e.subtype,p.backgroundTs,p.backgroundSeq,operation]:[e.subtype,e.pageId,e.traceSeq??null,ts,operation]);
+    if(seen.has(key)){duplicateMarkers++;continue;}seen.add(key);
+    if(e.subtype==='quota-storage-error'){storageErrors++;storageErrorsByOperation[operation]=(storageErrorsByOperation[operation]||0)+1;}
+    else{recoveryMarkers++;byOperation[operation]=(byOperation[operation]||0)+1;for(const k of fields){if(p[k]!=null){maxReported[k]=Math.max(maxReported[k]??0,p[k]);if(p[k]>0)positiveSamples[k]++;}}if(p.originalTimestampPreserved===true)timestampPreservedSamples++;}
+    const {backgroundSeq,backgroundTs,operation:ignored,...counts}=p;recent.push({ts,pageId:e.pageId,kind:e.subtype,operation,...counts});
+  }
+  return {availability:recoveryMarkers?'observed':'not-observed',recoveryMarkers,byOperation,positiveSamples,maxReported,timestampPreservedSamples,storageErrors,storageErrorsByOperation,duplicateMarkers,recent:recent.sort((a,b)=>a.ts-b.ts).slice(-40),note:'QoL-reported samples; maxima and positive marker counts are not unique recovered generations, a pending ledger, or additional HTTP successes. No recovery markers is not proof of zero recovery.'};
+}
+function buildQuotaUiDiscrepancies(witnesses){
+  const samples=witnesses.filter(e=>e.subtype==='quota-ui-observed'&&e.pageId&&e.quotaState?.renderedState==='count'&&safeResearchCount(e.quotaState.renderedCount)!==null&&safeResearchCount(e.quotaState.renderedCeiling)>0).sort((a,b)=>eventTs(a)-eventTs(b));
+  const last=new Map(), recent=[];let samePageDecreaseCandidates=0,crossPageDifferenceCandidates=0;
+  for(const e of samples){const q=e.quotaState, ts=eventTs(e), prev=last.get(e.pageId);
+    if(prev&&prev.quotaState.renderedCeiling===q.renderedCeiling&&prev.quotaState.renderedCount>q.renderedCount){samePageDecreaseCandidates++;recent.push({kind:'same-page-decrease',ts,pageId:e.pageId,priorTs:eventTs(prev),priorCount:prev.quotaState.renderedCount,count:q.renderedCount,ceiling:q.renderedCeiling});}
+    // Compare only close samples from distinct pages. Same ceiling does not establish account identity.
+    for(const [pageId,other] of last){if(pageId===e.pageId||ts-eventTs(other)>10000)continue;const o=other.quotaState;if(o.renderedCeiling===q.renderedCeiling&&o.renderedCount!==q.renderedCount){crossPageDifferenceCandidates++;recent.push({kind:'cross-page-difference',ts,pageId,otherPageId:e.pageId,priorTs:eventTs(other),priorCount:o.renderedCount,count:q.renderedCount,ceiling:q.renderedCeiling});}}
+    last.set(e.pageId,e);
+  }
+  return {samples:samples.length,samePageDecreaseCandidates,crossPageDifferenceCandidates,recent:recent.slice(-30),note:'Local rendered-count candidates only. Rolling expiry, account changes, stale snapshots and different accounts can explain differences; a cross-page comparison is not a reset or verified shared account.'};
+}
 function researchProjection(e){
   const out={type:'research',subtype:e.subtype,ts:e.ts,pageId:e.pageId,tabId:e.tabId,pageUrl:e.pageUrl||e.url};
   if(['quota-ui-observed','quota-state-observed'].includes(e.subtype)){const p=quotaStateProjection(e.quotaState,e.quotaProjection);return {...out,quotaState:p.state,quotaProjection:p.validation};}
@@ -3271,9 +3317,13 @@ function buildQuotaTrackerDiagnostics(events,rows){
     if(r.conversationScope){if(!firstByConversation.has(r.conversationScope))firstByConversation.set(r.conversationScope,r.ts);add(conversationRows,r.conversationScope,r);}
   }
   let matched=0,conflicts=0,ambiguous=0;const qolTypes={};
-  // Adjacent clock ticks are allowed only when both request-start timestamps also agree.
-  const compatible=(r,m)=>Math.abs(r.ts-m.at)<=1&&(r.ts===m.at||(r.startTs!==null&&m.startedAt!==null&&Math.abs(r.startTs-m.startedAt)<=2))&&(r.startTs===null||m.startedAt===null||Math.abs(r.startTs-m.startedAt)<=2);
-  for(const r of rows){if(!r.pageId)continue;const candidates=[];for(const t of [r.ts-1,r.ts,r.ts+1])for(const m of (qolByKey.get(key(r.pageId,t,r.status))||new Map()).values())if(compatible(r,m))candidates.push(m);if(candidates.length!==1){if(candidates.length>1)ambiguous++;continue;}const m=candidates[0];let reciprocal=0;for(const t of [m.at-1,m.at,m.at+1])for(const other of nativeByKey.get(key(r.pageId,t,r.status))||[])if(compatible(other,m))reciprocal++;if(reciprocal!==1){ambiguous++;continue;}matched++;const kind=m.kind;if(r.status>=200&&r.status<300)qolTypes[kind]=(qolTypes[kind]||0)+1;if(r.kind==='unknown')r.kind='qol-reported-'+kind;else if(r.kind.replace(/-candidate$/,'')!==kind)conflicts++;}
+  // The two independent hooks can timestamp the same response a few ms apart.
+  // Non-exact response times require both request starts, and reciprocal uniqueness.
+  const toleranceMs=10;
+  const startsAgree=(r,m)=>r.startTs!==null&&m.startedAt!==null&&Math.abs(r.startTs-m.startedAt)<=2;
+  const compatible=(r,m)=>Math.abs(r.ts-m.at)<=toleranceMs&&(r.ts===m.at||startsAgree(r,m))&&(r.startTs===null||m.startedAt===null||startsAgree(r,m));
+  const ticks=t=>Array.from({length:2*toleranceMs+1},(_,i)=>t-toleranceMs+i);
+  for(const r of rows){if(!r.pageId)continue;const candidates=[];for(const t of ticks(r.ts))for(const m of (qolByKey.get(key(r.pageId,t,r.status))||new Map()).values())if(compatible(r,m))candidates.push(m);if(candidates.length!==1){if(candidates.length>1)ambiguous++;continue;}const m=candidates[0];let reciprocal=0;for(const t of ticks(m.at))for(const other of nativeByKey.get(key(r.pageId,t,r.status))||[])if(compatible(other,m))reciprocal++;if(reciprocal!==1){ambiguous++;continue;}matched++;const kind=m.kind;if(r.status>=200&&r.status<300)qolTypes[kind]=(qolTypes[kind]||0)+1;if(r.kind==='unknown')r.kind='qol-reported-'+kind;else if(r.kind.replace(/-candidate$/,'')!==kind)conflicts++;}
   const gaps=[],gapsByTab=new Map();let gapCount=0;for(const [tabId,list] of timesByTab){list.sort((a,b)=>a-b);for(let j=1;j<list.length;j++){const ms=list[j]-list[j-1];if(ms>=1800000){gapCount++;const gap={tabId,fromTs:list[j-1],toTs:list[j],durationMs:ms};gaps.push(gap);add(gapsByTab,tabId,gap);}}}
   const lower=(a,v)=>{let l=0,h=a.length;while(l<h){const m=(l+h)>>1;if(a[m]<=v)l=m+1;else h=m;}return l;};
   const candidates=[];const conversationTimes=new Map(),candidatesByScope=new Map();let scopeNo=0;
@@ -3285,7 +3335,7 @@ function buildQuotaTrackerDiagnostics(events,rows){
   }
   const comparison=buildQuotaWitnessComparisons(witnesses,rows,gapsByTab,timesByTab,successByScope,conversationTimes,candidatesByScope,firstByTabTier,firstByConversation,lower);
   const ui=comparison.recent;
-  return {countComparison:buildQuotaCountComparison(witnesses),qolGenerationTypeCorrelation:{matchedResponses:matched,conflictingCandidates:conflicts,ambiguousCandidates:ambiguous,successfulQolReportedTypes:qolTypes,note:'Unique reciprocal document/status/time match; adjacent millisecond requires matching request start. QoL labels are independent observations, not additional generations.'},quotaWitnessCount:witnesses.length,recentQuotaWitnesses:ui,quotaStateValidation:comparison.totals,quotaCycleTransitions:comparison.cycleTransitions,quotaComparisonNote:comparison.note,driverLinkLatest:[...links.values()].sort((a,b)=>a.ts-b.ts).slice(-30).map(({ts,tabId,linkCounts})=>({ts,tabId,linkCounts})),storedDeliveryTests:tests.length,recentDeliveryTests:tests.sort((a,b)=>a.ts-b.ts).slice(-20).map(({ts,tabId,receiptRef})=>({ts,tabId,receiptRef})),structuredDriverMarkerRefs:{unique:driverRefs.size,repeated:repeatedDriverRefs,conflicting:conflictingDriverRefs},coverageGaps:{gapCount,recent:gaps.sort((a,b)=>b.durationMs-a.durationMs).slice(0,50),thresholdMs:1800000,source:'page lifecycle, pressure and native generation observations'},conversationCycleCandidates:{scopes:conversationRows.size,candidateCount:candidates.length,recent:candidates.sort((a,b)=>a.anchorTs-b.anchorTs).slice(-50),note:'Same explicit conversation route and tier across documents/tabs, never verified account identity. Candidate anchor requires at least tier-ceiling observed successes before a 429; later smaller recovery does not replace anchor. Only a descriptive support-reference deadline, not server state or a complete quota-cycle classification.'},note:'UI samples and QoL-reported state are not server data. Same conversation and tier do not establish account identity; do not merge unrelated conversations. Gaps mean no selected retained observations in a tab, not proven suspension. No automatic quota reset or countdown inferred.'};
+  return {recoveryDiagnostics:buildQuotaRecoveryDiagnostics(events),uiDiscrepancies:buildQuotaUiDiscrepancies(witnesses),countComparison:buildQuotaCountComparison(witnesses),qolGenerationTypeCorrelation:{matchedResponses:matched,conflictingCandidates:conflicts,ambiguousCandidates:ambiguous,successfulQolReportedTypes:qolTypes,note:'Unique reciprocal document/status/time match; up to 10ms response difference only with request starts within 2ms. QoL labels are independent observations, not additional generations.'},quotaWitnessCount:witnesses.length,recentQuotaWitnesses:ui,quotaStateValidation:comparison.totals,quotaCycleTransitions:comparison.cycleTransitions,quotaComparisonNote:comparison.note,driverLinkLatest:[...links.values()].sort((a,b)=>a.ts-b.ts).slice(-30).map(({ts,tabId,linkCounts})=>({ts,tabId,linkCounts})),storedDeliveryTests:tests.length,recentDeliveryTests:tests.sort((a,b)=>a.ts-b.ts).slice(-20).map(({ts,tabId,receiptRef})=>({ts,tabId,receiptRef})),structuredDriverMarkerRefs:{unique:driverRefs.size,repeated:repeatedDriverRefs,conflicting:conflictingDriverRefs},coverageGaps:{gapCount,recent:gaps.sort((a,b)=>b.durationMs-a.durationMs).slice(0,50),thresholdMs:1800000,source:'page lifecycle, pressure and native generation observations'},conversationCycleCandidates:{scopes:conversationRows.size,candidateCount:candidates.length,recent:candidates.sort((a,b)=>a.anchorTs-b.anchorTs).slice(-50),note:'Same explicit conversation route and tier across documents/tabs, never verified account identity. Candidate anchor requires at least tier-ceiling observed successes before a 429; later smaller recovery does not replace anchor. Only a descriptive support-reference deadline, not server state or a complete quota-cycle classification.'},note:'UI samples and QoL-reported state are not server data. Same conversation and tier do not establish account identity; do not merge unrelated conversations. Gaps mean no selected retained observations in a tab, not proven suspension. No automatic quota reset or countdown inferred.'};
 }
 function buildGenerationQuotaResearch(events,captureBounds=null){
   const rows=[],seen=new Set(),requests=new Map();let first=null,last=null;
@@ -3538,19 +3588,130 @@ function isResearchExportEvent(e) {
 
 // Report-only telemetry. Do not interpret a missing worker or terminal marker as failure.
 function diagnosticNumber(v) { return typeof v==='number' && Number.isFinite(v) && v>=0 ? v : null; }
+const RESEARCH_BOUNDARY_PHASES = new Set(['speed-startup','startup','discovery-start','discovery-complete','scan-terminal','retrieval-start','retrieval-loop-complete','worker-entry-drain-observed','archive-assembly-start','archive-assembly-complete','download-initiation','download-verification-start','download-verified','verified-checkpoints-start','verified-checkpoints-progress','verified-checkpoints-complete','local-export-complete','github-staging-start','github-staging-complete','terminal-completion']);
+const RESEARCH_OUTCOMES = new Set(['completed','failed','cancelled','aborted','paused','success','stopped','interrupted']);
 function compactResearchRunPayload(e) {
   const p=e.payload||{}, out={};
   const reasons=['explicit-fresh-export','resume-or-rebuild-export'];
   if(reasons.includes(p.reason))out.reason=p.reason;
   for(const k of ['durationMs','launchWaitMs','selectedConversations','queuedConversations','skippedFromQueue','olderAudits','githubSummaries'])if(diagnosticNumber(p[k])!==null)out[k]=p[k];
-  if(['completed','failed','cancelled','aborted','paused','success'].includes(p.outcome))out.outcome=p.outcome;
+  if(RESEARCH_OUTCOMES.has(p.outcome))out.outcome=p.outcome;
+  if(RESEARCH_BOUNDARY_PHASES.has(p.phase))out.phase=p.phase;
+  if(['hidden','visible'].includes(p.visibility))out.visibility=p.visibility;
+  for(const k of ['at','phaseAt','lastRetrievalStepAt','outstandingWorkerJobs','partNumber','entries','bytes','conversations','messages','completed','configured'])if(diagnosticNumber(p[k])!==null)out[k]=p[k];
   if(typeof p.id==='string'&&/^op-[a-z0-9-]{1,32}$/i.test(p.id))out.id=p.id;
-  const phaseNames=['launchToRun','downloadPermission','exportDbOpen','checkpointDispatchSync','checkpointRead','selectionCheckpointRead','checkpointWrite','discovery','incrementalIndexRead','githubResearchIndexRead','startupBeforeHistory','historyParsing','historyReadTotal','memoryParsing','memoryReadTotal','characterReadTotal','worker-serialization','worker-encoding','worker-compression','worker-crc32','worker-zipAssembly','storyStateIndex','linkedLorebookRead'];
+  const phaseNames=['launchToRun','downloadPermission','exportDbOpen','checkpointDispatchSync','checkpointRead','selectionCheckpointRead','checkpointWrite','discovery','incrementalIndexRead','githubResearchIndexRead','startupBeforeHistory','historyParsing','historyReadTotal','memoryParsing','memoryReadTotal','characterReadTotal','worker-serialization','worker-encoding','worker-compression','worker-crc32','worker-zipAssembly','storyStateIndex','linkedLorebookRead','discoveryGlobalRequests','discoveryPerBotRequests','nativePacingRequested','nativePacingActual','githubNewestPageVerification','workplanBuildSync'];
   const phases=p.meta?.phases||p.phases||{};out.phases={};
   for(const k of phaseNames){const v=phases[k];if(!v||typeof v!=='object')continue;const row={};for(const f of ['wallMs','count','calls','maxWallMs'])if(diagnosticNumber(v[f])!==null)row[f]=v[f];if(Object.keys(row).length)out.phases[k]=row;}
   out.counts={};for(const k of ['scanned','changed','skipped'])if(diagnosticNumber(p.counts?.[k])!==null)out.counts[k]=p.counts[k];
-  if(diagnosticNumber(p.meta?.verifiedParts)!==null)out.verifiedParts=p.meta.verifiedParts;
+  if(diagnosticNumber(p.meta?.verifiedParts??p.verifiedParts)!==null)out.verifiedParts=p.meta?.verifiedParts??p.verifiedParts;
   return out;
+}
+function researchRunTiming(events,row){
+  if(!row.pageId||!Number.isFinite(row.endTs)||row.endTs<row.startTs)return null;
+  const local=events.filter(e=>e.pageId===row.pageId&&eventTs(e)<=row.endTs).sort((a,b)=>eventTs(a)-eventTs(b));
+  const within=local.filter(e=>eventTs(e)>=row.startTs);
+  const phases=within.filter(e=>e.type==='performance'&&e.subtype==='research-export-phase');
+  const lastPhase=label=>phases.filter(e=>e.phase===label).at(-1)?.ts??null;
+  const lastRetrieval=within.filter(e=>e.type==='qol'&&e.feature==='research-export'&&e.subtype==='phase-outlier'&&['retrieve-history','retrieve-character-metadata','retrieve-native-memories','retrieve-linked-lorebook'].includes(e.operation||e.payload?.operation)).at(-1)?.ts??null;
+  const processing=lastPhase('conversation-processing'),save=lastPhase('archive-save-verify'),finished=phases.find(e=>e.phase==='finished')?.ts??null;
+  const durationAfter=t=>t===null?null:row.endTs-t;
+  const changes=local.filter(e=>e.type==='lifecycle'&&e.subtype==='visibility-change'&&['hidden','visible'].includes(e.visibilityState||e.interaction?.visibilityState));
+  const after=processing??lastRetrieval;
+  let hiddenMs=0,visibleMs=0,unknownMs=0,lastVisible=null;
+  if(after!==null){let state=changes.filter(e=>eventTs(e)<=after).at(-1);let vis=state?(state.visibilityState||state.interaction?.visibilityState):null, cursor=after;
+    const add=ms=>{if(vis==='hidden')hiddenMs+=ms;else if(vis==='visible')visibleMs+=ms;else unknownMs+=ms;};
+    for(const e of changes){const ts=eventTs(e);if(ts<=after)continue;add(ts-cursor);cursor=ts;vis=e.visibilityState||e.interaction?.visibilityState;if(vis==='visible')lastVisible=ts;}
+    add(row.endTs-cursor);
+  }
+  return {lastRetrievalOutlierTs:lastRetrieval,lastConversationProcessingTs:processing,lastArchiveSaveVerifyTs:save,firstFinishedProgressTs:finished,lastVisibleTransitionTs:lastVisible,afterLastRetrievalOutlierMs:durationAfter(lastRetrieval),afterLastConversationProcessingMs:durationAfter(processing),afterArchiveSaveVerifyMs:durationAfter(save),afterFirstFinishedProgressMs:durationAfter(finished),afterLastVisibleTransitionMs:durationAfter(lastVisible),visibilityIntervalStartTs:after,observedHiddenStateMs:after===null?null:hiddenMs,observedVisibleStateMs:after===null?null:visibleMs,unknownVisibilityMs:after===null?null:unknownMs,note:'Last retained outlier/progress observations are not retrieval completion timestamps. Finished progress is not a terminal operation receipt. Visibility intervals use last observed state, not measured suspension or CPU time; gaps and concurrent runs can limit association.'};
+}
+// New QoL phase boundaries support messages-only exports even when no normal
+// operation-start/end marker is emitted. Work exclusively with bounded fields.
+function addStructuredResearchRuns(events,runs){
+  const pages=new Map(),seen=new Set();
+  for(const e of events){
+    if(!e.pageId||e.type!=='qol'||e.feature!=='research-export'||!['phase-boundary','phase-outlier','visibility-transition'].includes(e.subtype))continue;
+    const p=compactResearchRunPayload(e), ts=eventTs(e);
+    if(!ts)continue;
+    if(e.subtype!=='phase-outlier'&&!p.phase)continue;
+    const op=e.operation||e.payload?.operation||null;
+    const key=JSON.stringify([e.pageId,e.subtype,ts,e.traceSeq??null,op,p.phase,p.partNumber,p.verifiedParts,p.conversations,p.outcome,p.bytes]);
+    if(seen.has(key))continue;seen.add(key);
+    const row={ts,subtype:e.subtype,operation:op,...p};
+    const a=pages.get(e.pageId)||[];a.push(row);pages.set(e.pageId,a);
+    if(e.subtype==='phase-boundary'&&p.phase==='speed-startup')runs.push({pageId:e.pageId,startTs:ts,endTs:null,kind:'speed',mode:'messages-only-speed',outcome:'terminal-not-observed',startup:null,completion:null});
+  }
+  for(const a of pages.values())a.sort((a,b)=>a.ts-b.ts);
+  runs.sort((a,b)=>a.startTs-b.startTs);
+  const grouped=new Map();for(const r of runs){const a=grouped.get(r.pageId)||[];a.push(r);grouped.set(r.pageId,a);}
+  // Bound Speed terminal association by the next observed export start. A new
+  // start never proves that the earlier run ended. Missing receipts stay unknown.
+  for(const a of grouped.values())for(let i=0;i<a.length;i++){
+    const r=a[i],next=a[i+1]?.startTs??Infinity;
+    if(r.kind!=='speed')continue;
+    const boundary=(pages.get(r.pageId)||[]).filter(e=>e.ts>=r.startTs&&e.ts<next&&e.subtype==='phase-boundary');
+    const terminals=boundary.filter(e=>e.phase==='terminal-completion');
+    if(terminals.length===1){const t=terminals[0];r.endTs=t.ts;r.outcome=t.outcome||'unknown';r.completion={verifiedParts:t.verifiedParts??null,reportedDurationMs:null,terminalEvidence:'qol-phase-boundary'};}
+    else if(terminals.length>1)r.terminalAmbiguous=true;
+  }
+  for(const a of grouped.values())for(let i=0;i<a.length;i++){
+    const r=a[i],next=a[i+1]?.startTs??Infinity;
+    const overlaps=a.some(o=>o!==r&&o.startTs<=(r.endTs??Infinity)&&(o.endTs??Infinity)>=r.startTs);
+    if(overlaps){r.structured={association:'ambiguous-overlapping-starts',note:'No phase or part metrics assigned across overlapping runs.'};
+      // A terminal on an overlapping Speed scope is not uniquely attributable.
+      if(r.kind==='speed'){r.endTs=null;r.completion=null;r.outcome='terminal-not-observed';}continue;}
+    if(r.terminalAmbiguous){r.structured={association:'ambiguous-terminal-markers',note:'Multiple terminal markers; no completion inferred.'};continue;}
+    const within=(pages.get(r.pageId)||[]).filter(e=>e.ts>=r.startTs&&e.ts<next&&e.ts<=(r.endTs??Infinity));
+    const boundaries=within.filter(e=>e.subtype==='phase-boundary');
+    if(!boundaries.length)continue;
+    const first=phase=>boundaries.find(e=>e.phase===phase)||null;
+    const last=phase=>boundaries.filter(e=>e.phase===phase).at(-1)||null;
+    const discovery=first('discovery-complete'), retrieval=first('retrieval-start'), terminal=last('terminal-completion');
+    const discoveryOutliers=within.filter(e=>e.subtype==='phase-outlier'&&e.operation==='discover-conversations'&&(!retrieval||e.ts<=retrieval.ts));
+    const discoveryReported=discoveryOutliers.length===1?discoveryOutliers[0]:null;
+    const counts=boundaries.filter(e=>e.phase==='verified-checkpoints-complete'&&Number.isSafeInteger(e.conversations));
+    const cumulative=r.kind==='speed'?counts.filter(e=>Number.isSafeInteger(e.verifiedParts)):[];
+    const lastCount=cumulative.at(-1)||null, intervals=[];let counterRegressions=0;
+    for(let j=1;j<cumulative.length;j++){
+      const a=cumulative[j-1],b=cumulative[j],delta=b.conversations-a.conversations,ms=b.ts-a.ts;
+      if(delta<0||b.verifiedParts<a.verifiedParts){counterRegressions++;continue;}
+      if(delta>0&&ms>0&&b.verifiedParts>a.verifiedParts)intervals.push({fromTs:a.ts,toTs:b.ts,additionalReportedVerifiedConversations:delta,elapsedMs:ms,conversationsPerMinute:delta*60000/ms});
+    }
+    const byPart=new Map();
+    for(const b of boundaries){if(!Number.isSafeInteger(b.partNumber)||b.partNumber<1)continue;
+      const part=byPart.get(b.partNumber)||{partNumber:b.partNumber,assemblyStartTs:null,assemblyCompleteTs:null,downloadStartTs:null,downloadVerifiedTs:null,verifiedBytes:null,verificationMarkers:0,checkpointCompleteTs:null};
+      if(b.phase==='archive-assembly-start')part.assemblyStartTs=b.ts;
+      if(b.phase==='archive-assembly-complete')part.assemblyCompleteTs=b.ts;
+      if(b.phase==='download-verification-start')part.downloadStartTs=b.ts;
+      if(b.phase==='download-verified'){part.verificationMarkers++;part.downloadVerifiedTs=b.ts;part.verifiedBytes=b.bytes??null;}
+      if(b.phase==='verified-checkpoints-complete')part.checkpointCompleteTs=b.ts;
+      byPart.set(b.partNumber,part);
+    }
+    const parts=[...byPart.values()].sort((a,b)=>a.partNumber-b.partNumber);
+    for(const p of parts){p.downloadVerificationMs=p.verificationMarkers===1&&p.downloadStartTs!==null&&p.downloadVerifiedTs>=p.downloadStartTs?p.downloadVerifiedTs-p.downloadStartTs:null;}
+    const unique=parts.filter(p=>p.verificationMarkers===1), ambiguousParts=parts.filter(p=>p.verificationMarkers>1).length;
+    const pacing=r.completion?.phases||{};
+    const complete=last('retrieval-loop-complete'), localComplete=last('local-export-complete');
+    const phases={};for(const b of boundaries){const v=phases[b.phase]||{firstTs:b.ts,lastTs:b.ts,count:0};v.lastTs=b.ts;v.count++;phases[b.phase]=v;}
+    const failures=within.filter(e=>e.subtype==='phase-outlier'&&['failed','cancelled','aborted','stopped','interrupted'].includes(e.outcome));
+    const safeFailures=new Set(['discover-conversations','retrieve-history','retrieve-character-metadata','retrieve-native-memories','retrieve-linked-lorebook','assemble-and-verify-zip','githubStagingTotal']);
+    r.structured={association:'unique-document-run-window',boundaryCount:boundaries.length,phases,
+      discoveryReportedMs:discoveryReported?.durationMs??r.startup?.phases?.discovery?.wallMs??null,discoveryOutcome:discoveryReported?.outcome??null,
+      discoveryBoundaryElapsedMs:discovery?discovery.ts-r.startTs:null,selectedConversations:discovery?.conversations??retrieval?.conversations??r.startup?.selectedConversations??null,
+      retrievalStartTs:retrieval?.ts??null,retrievalCompleteTs:complete?.ts??null,localExportCompleteTs:localComplete?.ts??null,terminalBoundaryTs:terminal?.ts??null,
+      retrievalToTerminalMs:complete&&terminal&&terminal.ts>=complete.ts?terminal.ts-complete.ts:null,
+      retrievalToLocalCompletionMs:complete&&localComplete&&localComplete.ts>=complete.ts?localComplete.ts-complete.ts:null,
+      lastObservedBoundaryTs:boundaries.at(-1).ts,elapsedThroughLastBoundaryMs:boundaries.at(-1).ts-r.startTs,
+      reportedVerifiedConversations:lastCount?.conversations??null,reportedVerifiedParts:lastCount?.verifiedParts??terminal?.verifiedParts??null,
+      reportedMessages:lastCount?.messages??terminal?.messages??null,checkpointCounterRegressions:counterRegressions,
+      observedVerificationIntervals:intervals.slice(-100),observedVerificationIntervalCount:intervals.length,
+      partNumbersObserved:parts.length,uniquelyObservedVerifiedDownloads:unique.length,ambiguousPartNumbers:ambiguousParts,
+      observedVerifiedDownloadBytes:unique.length&&unique.every(p=>p.verifiedBytes!==null)?unique.reduce((n,p)=>n+p.verifiedBytes,0):null,parts:parts.slice(-100),
+      nativePacingRequestedMs:pacing.nativePacingRequested?.wallMs??null,nativePacingActualMs:pacing.nativePacingActual?.wallMs??null,
+      reportedFailureOutliers:failures.length,recentFailureOutliers:failures.slice(-20).map(e=>({ts:e.ts,operation:safeFailures.has(e.operation)?e.operation:'other-or-unreported',outcome:e.outcome,durationMs:e.durationMs??null})),
+      note:'Phase and part evidence is QoL-reported, not independent ZIP validation. Speed checkpoint counts may include resumed work; interval rates use differences between observed checkpoints only. Download verification does not imply checkpoint persistence or whole-run completion. Missing metrics are unknown. Wall times may overlap.'};
+  }
 }
 function buildResearchRunDiagnostics(events) {
   const runs=[], active=new Map(), seen=new Set();let unmatchedStartup=0,unmatchedEnd=0;
@@ -3560,12 +3721,17 @@ function buildResearchRunDiagnostics(events) {
     if(!e.pageId)continue;
     const dedup=JSON.stringify([e.pageId,e.subtype,op||null,ts]);if(seen.has(dedup))continue;seen.add(dedup);
     const key=JSON.stringify([e.pageId,op]);
-    if(e.subtype==='operation-start'){if(!op||active.has(key))continue;const row={startTs:ts,endTs:null,mode:p.reason||'unknown',outcome:'terminal-not-observed',startup:null,completion:null};runs.push(row);active.set(key,row);}
+    if(e.subtype==='operation-start'){if(!op||active.has(key))continue;const row={pageId:e.pageId,startTs:ts,endTs:null,kind:'normal',mode:p.reason||'unknown',outcome:'terminal-not-observed',startup:null,completion:null};runs.push(row);active.set(key,row);}
     else if(e.subtype==='startup-ready'){const candidates=[...active.entries()].filter(([k,v])=>JSON.parse(k)[0]===e.pageId&&!v.startup&&v.startTs<=ts);if(candidates.length!==1){unmatchedStartup++;continue;}candidates[0][1].startup={ts,...p};}
     else {const row=active.get(key);if(!row){unmatchedEnd++;continue;}row.endTs=ts;row.outcome=p.outcome||(['completed','failed','cancelled','aborted','paused','success'].includes(e.outcome)?e.outcome:'unknown');row.completion={durationMs:diagnosticNumber(e.durationMs),...p};active.delete(key);}
   }
-  const outcomes={};for(const r of runs)outcomes[r.outcome]=(outcomes[r.outcome]||0)+1;
-  return {runs:runs.length,outcomes,unmatchedStartup,unmatchedEnd,recent:runs.slice(-20),note:'QoL-reported wall times may overlap and include network/storage waits. A missing terminal marker is not proof of interruption or failure. Cache reuse counts require explicit telemetry or archive manifest evidence; faster discovery alone does not establish a cache hit.'};
+  addStructuredResearchRuns(events,runs);
+  const outcomes={},byKind={normal:0,speed:0};for(const r of runs){outcomes[r.outcome]=(outcomes[r.outcome]||0)+1;byKind[r.kind]++;}
+  for(const r of runs.slice(-20)){
+    const overlaps=runs.some(o=>o!==r&&o.pageId===r.pageId&&o.startTs<=(r.endTs??Infinity)&&(o.endTs??Infinity)>=r.startTs);
+    r.timing=overlaps?{note:'Overlapping runs on the same document; phase association unavailable.'}:researchRunTiming(events,r);
+  }
+  return {runs:runs.length,byKind,outcomes,unmatchedStartup,unmatchedEnd,recent:runs.slice(-20),note:'QoL-reported wall times may overlap and include network/storage waits. A missing terminal marker is not proof of interruption or failure. Cache reuse counts require explicit telemetry or archive manifest evidence; faster discovery alone does not establish a cache hit.'};
 }
 function buildDislikeFailureDiagnostics(events) {
   const workers=[], posts=new Map(), failures=[], seen=new Set(), reasons={};
@@ -4172,6 +4338,7 @@ function renderOverview() {
   if(s.generationQuotaResearch?.tierResearch){const t=s.generationQuotaResearch.tierResearch;if(t.tierObservations||t.profileObservations||t.responsesWithKnownTier)extra.push(`<div><strong>Subscription tier evidence:</strong> ${t.responsesWithKnownTier} generation response(s) with observed tier · ${t.responsesWithoutKnownTier} unknown · ${t.knownLabelTransitions} observed label change(s) · ${t.profilesWithRole}/${t.profileObservations} profile response(s) with allowlisted role evidence · ${t.responseEvidenceCounts['conflicting-tier-evidence-at-response']||0} conflicting generation observation(s). Resolved profile tier evidence: ${Object.entries(t.resolvedProfileTierCounts||{}).map(([tier,n])=>`${esc(tier)} ×${n}`).join(' · ')||'not observed'}. <em>Role mapping is support-confirmed; actual account usage remains unknown.</em></div>`);}
   if(s.generationQuotaResearch?.captureAvailability){const a=s.generationQuotaResearch.captureAvailability;extra.push(`<div><strong>Quota observation coverage:</strong> native responses ${esc(a.generationResponses)} · QoL state ${esc(a.quotaSnapshots)} · quota button ${esc(a.quotaButton)}. <em>Server account usage unavailable; no observations do not mean zero usage.</em></div>`);}
   if(s.generationQuotaResearch?.trackerDiagnostics?.countComparison?.samples){const c=s.generationQuotaResearch.trackerDiagnostics.countComparison;extra.push(`<div><strong>Quota rolling versus cycle:</strong> ${c.divergentSamples}/${c.samples} state samples differed · ${c.flatOrFallingWhileCycleIncreases} same-document transitions with cycle rising while rolling usage stayed flat or fell. <em>${esc(c.note)}</em></div>`);}
+  if(s.generationQuotaResearch?.trackerDiagnostics?.recoveryDiagnostics){const r=s.generationQuotaResearch.trackerDiagnostics.recoveryDiagnostics,u=s.generationQuotaResearch.trackerDiagnostics.uiDiscrepancies;if(r.recoveryMarkers||r.storageErrors||u.samePageDecreaseCandidates||u.crossPageDifferenceCandidates)extra.push(`<div><strong>Quota recovery evidence:</strong> ${r.recoveryMarkers} recovery marker(s) · ${r.positiveSamples.recovered} positive recovery sample(s) · ${r.storageErrors} storage error marker(s) · ${u.samePageDecreaseCandidates} same-page decrease / ${u.crossPageDifferenceCandidates} cross-page difference candidate(s). <em>Not unique generations or verified account resets.</em></div>`);}
   if(s.generationQuotaResearch?.trackerDiagnostics){const d=s.generationQuotaResearch.trackerDiagnostics;extra.push(`<div><strong>Quota tracker witnesses:</strong> ${d.quotaWitnessCount} state/UI sample(s) · ${d.qolGenerationTypeCorrelation.matchedResponses} QoL/network matches · ${d.storedDeliveryTests} stored Driver delivery test(s) · ${d.coverageGaps.gapCount} tab observation gap(s) ≥30 min. Not authoritative account usage.</div>`);if(d.quotaStateValidation){const v=d.quotaStateValidation;extra.push(`<div><strong>Quota-state compatibility:</strong> ${v.stateSamples} state sample(s) · ${v.normalizedFields} normalized field(s) · ${v.unsupportedFields+v.invalidFields} rejected field(s) · ${v.pairedUiSamples} paired UI sample(s) · ${v.countMismatchCandidates+v.renderedCountMismatchCandidates} count mismatch candidate(s) · ${v.olderAnchorCandidates} older anchor candidate(s) · ${v.prematurePassedEstimateCandidates+v.expiredActiveEstimateCandidates} state/UI estimate mismatch candidate(s) · ${v.cycleRefChanges} cycle reference change(s) · ${v.manualEstimateResets} manual estimate reset(s). Older discarded values cannot be restored; local comparisons are not server quota evidence.</div>`);}}
   if(s.generationQuotaResearch?.targetedResearch?.validMarkerEvents){const r=s.generationQuotaResearch.targetedResearch;extra.push(`<div><strong>Targeted quota tests:</strong> ${r.validMarkerEvents} stored marker(s) · ${r.liveRuns} live run(s) · ${r.simulatedRuns} simulated run(s) · ${r.conflictingSequenceEvents} conflicting sequence(s). <em>Driver-reported evidence, not server-confirmed tests.</em></div>`);}
   if(s.lorebookImportResearch?.formResearch?.observations){const f=s.lorebookImportResearch.formResearch;extra.push(`<div><strong>Lorebook import form:</strong> ${f.observations} sampled states · ${f.saveClickEvents} observed Save clicks · ${f.formReplacements} sampled form/control replacements · ${f.formChangedBeforeSubmitTransitions} observed pre-submit interruptions. <em>Clicks do not prove successful submission.</em></div>`);}
@@ -4188,7 +4355,9 @@ function renderOverview() {
     const f=s.favoritesCoverage;
     extra.push(`<div><strong>Favorites search coverage:</strong> ${f.accountFavoriteCount!=null?`${f.accountFavoriteCount.toLocaleString()} latest observed saved IDs · `:''}${f.nativeRequestedIds.toLocaleString()} IDs in the largest observed native search${f.nativeIndexedFound!=null?` · ${f.nativeIndexedFound.toLocaleString()} indexed hits reported`:''}${f.notIncludedInNativeQuery!=null?` · ${f.notIncludedInNativeQuery.toLocaleString()} IDs not present in that native request`:''}${f.smallBatchSearchesObserved?` · ${f.smallBatchSearchesObserved} small-batch search(es) observed`:''}. <em>${esc(f.coverage)}</em></div>`);
   }
-  if(s.researchExport?.runDiagnostics?.runs){const d=s.researchExport.runDiagnostics;extra.push(`<div><strong>Research Export runs:</strong> ${d.runs} observed · ${Object.entries(d.outcomes).map(([k,v])=>`${esc(k)} ×${v}`).join(' · ')}. ${d.recent.slice(-4).map(r=>`${esc(r.mode)}: discovery ${r.startup?.phases?.discovery?.wallMs!=null?(r.startup.phases.discovery.wallMs/1000).toFixed(1)+'s':'not observed'}, ${esc(r.outcome)}`).join(' | ')}. <em>${esc(d.note)}</em></div>`);}
+  if(s.researchExport?.runDiagnostics?.runs){const d=s.researchExport.runDiagnostics;extra.push(`<div><strong>Research Export runs:</strong> ${d.runs} observed · ${Object.entries(d.outcomes).map(([k,v])=>`${esc(k)} ×${v}`).join(' · ')}. ${d.recent.slice(-4).map(r=>`${esc(r.mode)}: discovery ${(r.structured?.discoveryReportedMs??r.startup?.phases?.discovery?.wallMs)!=null?((r.structured?.discoveryReportedMs??r.startup.phases.discovery.wallMs)/1000).toFixed(1)+'s':'not observed'}, ${esc(r.outcome)}`).join(' | ')}. <em>${esc(d.note)}</em></div>`);}
+  if(s.researchExport?.runDiagnostics?.runs){const latest=s.researchExport.runDiagnostics.recent.filter(r=>r.kind==='speed'&&r.structured?.association==='unique-document-run-window').at(-1);if(latest){const d=latest.structured;extra.push(`<div><strong>Speed export (latest observed attempt):</strong> ${esc(latest.outcome)} · ${d.selectedConversations??'unknown'} discovered · ${d.reportedVerifiedConversations??'unknown'} reported checkpoint-verified conversations · ${d.reportedVerifiedParts??'unknown'} reported parts · ${d.uniquelyObservedVerifiedDownloads} uniquely observed download verifications${d.observedVerifiedDownloadBytes!=null?` · ${d.observedVerifiedDownloadBytes.toLocaleString()} reported verified bytes`:''}. <em>Partial part receipts are not terminal completion.</em></div>`);}}
+  if(s.researchExport?.runDiagnostics?.runs){const timed=s.researchExport.runDiagnostics.recent.filter(r=>r.timing?.afterLastConversationProcessingMs!=null);if(timed.length){const t=timed.at(-1).timing;extra.push(`<div><strong>Research Export late-stage observations:</strong> ${(t.afterLastConversationProcessingMs/60000).toFixed(1)} min from last conversation-processing marker to terminal receipt · ${(t.observedHiddenStateMs/60000).toFixed(1)} min in last-observed hidden state. <em>Not measured finalization or suspension duration.</em></div>`);}}
   if(s.researchExport?.pages){const r=s.researchExport;extra.push(`<div><strong>Research Export pressure:</strong> ${r.pages} exporter page(s) · ${r.progressMutations.toLocaleString()} processed progress updates${r.legacyProgressPatternSamples?` · ${r.legacyProgressPatternSamples.toLocaleString()} legacy PRE pattern samples`:''} · ${r.longTasks} Long Task(s), worst ${Math.round(r.worstLongTaskMs).toLocaleString()}ms${r.top[0]?.topFreezes?.[0]?` · last observed progress phase near worst freeze: ${esc(r.top[0].topFreezes[0].phase)}`:''}. <em>Progress stage is not CPU attribution; detailed page timelines are in the export. No new observers are used.</em></div>`);}
   if(s.qolTraceAvailability){const t=s.qolTraceAvailability;extra.push(`<div><strong>QoL trace availability:</strong> ${esc(t.state)} · ${t.configChecks} configuration checks (${t.enabledChecks} enabled, ${t.disabledChecks} disabled) · ${t.explicitTraceEvents} observed trace event(s)${t.latestLinkStatus?` · latest connection ${esc(t.latestLinkStatus)}`:''}. <em>${esc(t.recommendation)}</em></div>`);}
   if ((s.severeFreezeTimeline?.count || 0) > 0 && !s.qolTraceAvailability?.explicitTraceEvents) {
@@ -4958,7 +5127,14 @@ function applyNetworkExportPrivacy(event){
   return safe;
 }
 
+function stripQuotaAccountScope(value,depth=0){
+  if(depth>16)return '[MAX_DEPTH]';
+  if(Array.isArray(value))return value.map(v=>stripQuotaAccountScope(v,depth+1));
+  if(!value||typeof value!=='object')return value;
+  const out={};for(const [k,v] of Object.entries(value)){if(/^(?:scope|account[-_]?scope(?:[-_]?id)?|account[-_]?(?:id|uuid))$/i.test(k))continue;out[k]=stripQuotaAccountScope(v,depth+1);}return out;
+}
 function sanitizeEventForExport(event) {
+  if(event.type==='qol'&&event.feature==='generation-quota')event=stripQuotaAccountScope(event);
   if(event.type==='qol'&&event.feature==='generation-quota'&&event.subtype==='account')event={...event,payload:{accountEvidenceObserved:true},meta:null,counts:null};
   if(event.type==='driver'&&QUOTA_RESEARCH_ACTIONS.has(event.subtype)){const p=compactVersionProjection(event);return sanitizeForExport(p?{...p,id:typeof event.id==='number'?event.id:undefined}:{type:'driver',subtype:'quota-research-invalid',ts:event.ts});}
   if(event.type==='research')return sanitizeForExport({...((researchProjection(event))||{type:'research',subtype:'unknown',ts:event.ts}),id:typeof event.id==='number'?event.id:undefined});
@@ -4979,7 +5155,7 @@ function makeShareSafePseudonymizer() {
   };
   const uuid=/\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b/ig;
   const userId=/\bkp:[A-Za-z0-9._-]{10,}\b/g;
-  const identifierKeys=/^(?:id|botid|characterid|lorebookid|userid|creator_user_id|conversationid|messageid|pageid|sessionid|workerSessionId|traceSessionId|requestId|driverTarget|itemId|character_id|conversation_id|alt_message_id|jobId|bulkRunId|runId|helperSessionId)$/i;
+  const identifierKeys=/^(?:id|botid|characterid|lorebookid|userid|creator_user_id|conversationid|messageid|pageid|sessionid|workerSessionId|traceSessionId|requestId|driverTarget|itemId|character_id|conversation_id|alt_message_id|jobId|bulkRunId|runId|helperSessionId|accountScope|accountScopeId|accountId|accountUuid)$/i;
   const labelKeys=/^(?:name|creator_username|displayName|username|creatorName|botName|lorebookName|characterName)$/i;
   function transform(value,key='',depth=0) {
     if(depth>24)return '[MAX_DEPTH]';

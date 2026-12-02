@@ -1,8 +1,8 @@
 (() => {
   // Static source stamp: never call the runtime manifest API from an injected
   // page script. The runtime API can disappear after a hot extension reload.
-  const INSPECTOR_VERSION = '0.1.19';
-  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.19-20261130-r2';
+  const INSPECTOR_VERSION = '0.1.20';
+  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.20-20261202-r2';
   const PAGE_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   // The main collector and the additive Driver-support probe are two IIFEs in
   // the same content-script world. Link their shutdowns by this *instance-local*
@@ -140,8 +140,8 @@
     if (value.startsWith('saving and verifying ')) return 'archive-save-verify';
     if (value.startsWith('checking download ')) return 'download-permission';
     if (value.startsWith('starting a fresh ')) return 'fresh-start';
-    if (value.startsWith('export finished')) return 'finished';
-    if (value.startsWith('stopped') || value.startsWith('bot scan stopped')) return 'stopped';
+    if (value.startsWith('export finished') || value.startsWith('speed export finished')) return 'finished';
+    if (value.startsWith('stopped') || value.startsWith('bot scan stopped') || value.startsWith('speed export stopped')) return 'stopped';
     if (value.includes('cancelled')) return 'cancelled';
     return 'other';
   }
@@ -2736,7 +2736,15 @@ function quotaGenerationMetadata(v){
     return e;
   }
 
+  function stripQuotaAccountScope(value,depth=0){
+    if(depth>16)return '[MAX_DEPTH]';
+    if(Array.isArray(value))return value.map(v=>stripQuotaAccountScope(v,depth+1));
+    if(!value||typeof value!=='object')return value;
+    const out={};for(const [k,v] of Object.entries(value)){if(/^(?:scope|account[-_]?scope(?:[-_]?id)?|account[-_]?(?:id|uuid))$/i.test(k))continue;out[k]=stripQuotaAccountScope(v,depth+1);}return out;
+  }
+
   function trackQolTelemetry(e) {
+    if(e.feature==='generation-quota')e=stripQuotaAccountScope(e);
     const receivedAt = Date.now();
     if(e.feature==='generation-quota'&&e.subtype==='account')e={...e,payload:{accountEvidenceObserved:true},meta:null,counts:null};
     const eventTs = traceEventTs(e, receivedAt);
@@ -3147,7 +3155,7 @@ function quotaGenerationMetadata(v){
         for (const e of rows) {
           if (entries.length >= 128 || !Number.isFinite(e.startTime) || e.startTime < startedAt ||
               !Number.isFinite(e.value) || e.value < 0 || typeof e.hadRecentInput !== 'boolean') { omitted++; continue; }
-          entries.push({startTimeMs:e.startTime,shiftValue:e.value,hadRecentInput:e.hadRecentInput});
+          entries.push({startTimeMs:e.startTime,entryStartTs:Math.round(performance.timeOrigin+e.startTime),shiftValue:e.value,hadRecentInput:e.hadRecentInput});
         }
         const browserReportedDrops = Number.isSafeInteger(options?.droppedEntriesCount) && options.droppedEntriesCount >= 0 ? options.droppedEntriesCount : null;
         if (rows.length || browserReportedDrops > 0) emit({type:'performance',subtype:'layout-shift-batch',
@@ -3693,8 +3701,8 @@ function quotaGenerationMetadata(v){
   })();
   // Share the main collector's immutable source stamp; do not access runtime
   // manifest APIs from the Driver-support content-script probe.
-  const inspectorVersion = contentLifetime?.version || '0.1.19';
-  const inspectorBuildId = contentLifetime?.buildId || 'sci-content-0.1.19-20261130-r2';
+  const inspectorVersion = contentLifetime?.version || '0.1.20';
+  const inspectorBuildId = contentLifetime?.buildId || 'sci-content-0.1.20-20261202-r2';
 
   function stopStaleHeartbeat() {
     if (stopped) return;

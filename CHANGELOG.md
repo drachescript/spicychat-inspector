@@ -1,3 +1,12 @@
+## 0.1.20
+- Added Speed Research Export run, multipart verification and phase-boundary diagnostics, including observed checkpoint throughput, pacing and explicit terminal outcomes.
+- Improved recognition of Speed export stop and finish progress without retaining status text.
+- Improved generation type correlation with current QoL markers while preserving independent network generation totals and rejecting ambiguous matches.
+- Added recovered-generation observation summaries, quota storage-error diagnostics and cross-tab counter discrepancy candidates.
+- Improved Research Export diagnostics with late-stage progress, terminal receipt and observed visibility timing.
+- Added layout-shift window timestamps and nearby diagnostic context without attributing causation.
+- Removed raw account-scope identifiers from generation-quota diagnostic capture and exports.
+
 ## 0.1.19
 - Improved Dislike diagnostics by separating missing native rating controls from failed rating requests and identifying nearby worker activity.
 - Added Research Export run summaries for discovery, startup, checkpoint timings and observed completion or failure.
