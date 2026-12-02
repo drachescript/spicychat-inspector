@@ -1,3 +1,10 @@
+## 0.1.21
+- Added QoL v0.3.11 Research Export phase-scoped timing, native request counts, bridge timing availability, separate aggregate metrics and Speed terminal diagnostics.
+- Added Speed selection reuse, expanded history page observations, attempt versus cumulative verification counts, cancellation and resource cleanup evidence.
+- Added phase-scoped resource observation and background job interval correlation, with explicit timing overlap and sampled-memory limitations.
+- Added same-tab quota recovery history comparisons, document-scoped generation request reconciliation and Counter cooldown/retry/readiness evidence and workload-window summaries.
+- Preserved older recording support and existing privacy boundaries; no additional polling, browser actions, shared testing transport or ownership changes.
+
 ## 0.1.20
 - Added Speed Research Export run, multipart verification and phase-boundary diagnostics, including observed checkpoint throughput, pacing and explicit terminal outcomes.
 - Improved recognition of Speed export stop and finish progress without retaining status text.

@@ -1,8 +1,8 @@
 (() => {
   // Static source stamp: never call the runtime manifest API from an injected
   // page script. The runtime API can disappear after a hot extension reload.
-  const INSPECTOR_VERSION = '0.1.20';
-  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.20-20261202-r2';
+  const INSPECTOR_VERSION = '0.1.21';
+  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.21-20261202-r1';
   const PAGE_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   // The main collector and the additive Driver-support probe are two IIFEs in
   // the same content-script world. Link their shutdowns by this *instance-local*
@@ -3391,13 +3391,15 @@ function quotaGenerationMetadata(v){
           return;
         }
         if(rawMarker.schema==='counter-event-v1'||e.data.type==='counter-event-v1'){
-          const actions=['confirmed','send-check','send-attempt','send-result','visibility-change','scheduler-heartbeat','driver-start','reload','recovery-notice','reload-dispatched','cooldown-restored','limit','retry','recovery-complete','reload-ready','manual-intervention','network-429-unattributed','recovered','retry-deferred'];
+          const actions=['confirmed','send-check','send-attempt','send-result','visibility-change','scheduler-heartbeat','driver-start','reload','recovery-notice','reload-dispatched','cooldown-restored','limit','retry','recovery-complete','reload-ready','manual-intervention','network-429-unattributed','recovered','retry-deferred','maintenance-reload','generation-result','response-timeout'];
           if(!actions.includes(rawAction)){driverLink.invalidMarkers++;return;}
           if(rawAction==='scheduler-heartbeat'){noteDriverHeartbeat('scheduler',{role:'counter'});return;}
           const data={};for(const k of ['at','number','lastConfirmedNumber','pendingNumber','cooldownDeadline','retryCount','httpStatus']){const n=safeResearchCount(rawMarker[k]);if(n!==null)data[k]=n;}
           if(typeof rawMarker.eventId==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(rawMarker.eventId))data.markerRef=rawMarker.eventId;
           if(typeof rawMarker.errorCode==='string'&&/^SC-\d{3}-\d{4}$/.test(rawMarker.errorCode))data.errorCode=rawMarker.errorCode;
           if(typeof rawMarker.userAiPaired==='boolean')data.userAiPaired=rawMarker.userAiPaired;
+          if(['inspector-not-recording','inspector-not-ready','inspector-unavailable','browser-unavailable','browser-not-ready','account-not-verified','profile-unavailable','counter-tab-unavailable','rate-limit-cooldown-expired','native-network-429','persisted-hold','first-exact-reply-after-429'].includes(rawMarker.reason))data.reason=rawMarker.reason;
+          if(['free','get-a-taste','true-supporter','all-in','unknown'].includes(rawMarker.tier))data.tier=rawMarker.tier;
           const canonical={'send-attempt':'counter-send','confirmed':'counter-confirmed'}[rawAction]||rawAction;
           emit({type:'driver',subtype:canonical,action:rawAction,role:'counter',phase:'event',driverNumber:data.number??null,counterEvidence:data});return;
         }
@@ -3701,8 +3703,8 @@ function quotaGenerationMetadata(v){
   })();
   // Share the main collector's immutable source stamp; do not access runtime
   // manifest APIs from the Driver-support content-script probe.
-  const inspectorVersion = contentLifetime?.version || '0.1.20';
-  const inspectorBuildId = contentLifetime?.buildId || 'sci-content-0.1.20-20261202-r2';
+  const inspectorVersion = contentLifetime?.version || '0.1.21';
+  const inspectorBuildId = contentLifetime?.buildId || 'sci-content-0.1.21-20261202-r1';
 
   function stopStaleHeartbeat() {
     if (stopped) return;
