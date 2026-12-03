@@ -1,1 +1,4 @@
-/bat
+/dist/
+__pycache__/
+>>>>>>> 18eeb20d7567aa8e2b3d4366363f2c49cf184683
+*.zip
