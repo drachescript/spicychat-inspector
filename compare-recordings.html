@@ -1,0 +1,7 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Compare Inspector recordings</title><link rel="stylesheet" href="ui.css"></head>
+<body class="inspector">
+<header class="topbar"><div><h1>Compare recordings</h1><p>Local comparison of retained diagnostic summaries</p></div><div class="actions"><a class="buttonLink" href="inspector.html">Back to Inspector</a></div></header>
+<section class="exportPrivacy"><p>Select two Inspector JSON or JSON.gz exports. Only the metadata prefix is read; event bodies are not imported, and nothing is uploaded or written to storage.</p><p><label>Baseline <input type="file" id="baseline" accept=".json,.gz,application/json,application/gzip"></label> <label>Comparison <input type="file" id="candidate" accept=".json,.gz,application/json,application/gzip"></label> <button id="compare" class="primary">Compare</button></p><p id="comparison-status" role="status"></p><p class="muted">Counts and sampled peaks depend on workload, capture settings, browser, versions and retention. Differences are descriptive, not proof of a regression. Missing measurements are unknown. Metadata summaries are not independently verified against the event body.</p></section>
+<section id="comparison-result" class="overview" aria-live="polite"></section>
+<script src="diagnostic-reporting.js"></script><script src="compare-recordings.js"></script></body></html>

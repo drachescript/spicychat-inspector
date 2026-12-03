@@ -1,3 +1,14 @@
+## 0.1.23
+- Extended Native Lorebook Research with bounded Chatbot detail book-list observations and type-only Persona attach schema witnesses from existing captured responses. Report-local equality references and prior observations are not effective attachment state; unknown native fields, activation and token allocation remain unresolved. No extra requests, polling or response reads.
+- Added independent passive Native Lorebook Research reporting for retained native inventory chronology, entry edits/priorities, duplicate inventory rows, successful Persona attachment operations and generation correlation. Native activation, actual insertion order, effective attachment state, deduplication and token allocation remain unknown. No capture, network or prompt changes.
+- Added scoped retained-evidence coverage reporting, explicit recording start/stop observations, mobile trace sampling retention, and current retention-limit context. Missing history and terminal evidence remain distinct from confirmed failure; historical pruned counts remain unknown.
+- Added bounded one-in-32 synchronous emit timing and document-lifetime delivery-counter snapshots on existing pressure events, without extra timers or requests for capture. Reported timings are not CPU totals.
+- Added local JSON/JSON.gz recording comparison using only the leading metadata object; no event bodies imported or transmitted.
+- Added feature-summary protocol compatibility reporting for mapped/unmapped markers, accepted, rejected and null fields, with no arbitrary new payload retention.
+- Extracted native navigation report helpers into a separate module without changing their analysis logic.
+- Added offline diagnostic regression tests and a CI validation step before browser packaging.
+- Shared automated testing runtime remains unchanged; existing live diagnostic verification is still required.
+
 ## 0.1.22
 - Aligned chat-fill, tab inventory and Lorebook import outcome/count-scope allowlists with QoL v0.3.12.
 - Observe native navigation at window capture before the QoL workaround can stop propagation; keep its known synthetic control clicks separate from trusted activation and allow a bounded final sample, without attributing script origin or recording generic targets.

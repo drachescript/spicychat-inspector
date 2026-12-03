@@ -1510,10 +1510,59 @@ function sanitizeNetworkBodyByEndpoint(value, { url, role, status }) {
   if (!isCoreDiagnosticHost(url) && !isRatingsApiUrl(url)) return bodyPrivacyMeta(value, role === 'request' ? 'third-party-request' : 'third-party-response');
   return scrubGenericNetworkPrivateFields(value);
 }
+// Narrow witness for existing native response capture. Unknown field values are never retained.
+function nativeLorebookWitness(e, captureRaw=false) {
+  if(e?.type!=='network'||! /^(?:xhr|fetch)-response$/.test(e.subtype||''))return null;
+  const uuid=v=>typeof v==='string'&&/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(v)?v.toLowerCase():null;
+  const ident=v=>uuid(v)||(!captureRaw&&typeof v==='string'&&/^\[(?:UUID|ID)-[1-9]\d{0,8}\]$/i.test(v)?v.toLowerCase():null);
+  let u;try{u=new URL(e.finalUrl||e.responseUrl||e.requestedUrl||e.url||'');}catch(_){return null;}
+  if(u.protocol!=='https:'||!/(?:^|\.)(?:nd-api\.com|spicychat\.ai)$/i.test(u.hostname))return null;
+  const character=/^\/v2\/characters\/([^/]+)\/?$/.exec(u.pathname),persona=/^\/personas\/([^/]+)\/lorebook\/attach\/?$/.exec(u.pathname);
+  const method=String(e.method||'').toUpperCase(),ok=Number.isInteger(e.status)&&e.status>=200&&e.status<300;
+  const isChar=character&&ident(character[1])&&method==='GET',isPersona=persona&&ident(persona[1])&&method==='POST';
+  if(!isChar&&!isPersona)return null;
+  const obj=v=>v&&typeof v==='object'&&!Array.isArray(v);
+  const own=(v,k)=>Object.prototype.hasOwnProperty.call(v,k);
+  const fields=['id','lorebookId','lorebook_id','lorebook','lorebooks','personaId','persona_id','user_persona_id','attachment','data','success','status'];
+  const types=['null','uuid','string','number','boolean','array','object','other'];
+  function schema(v, prior=false){
+    if(!obj(v)||(!prior&&(v.redacted===true||v.__truncated__===true||v._inspectorPrivacy)))return null;
+    const kind=x=>x===null?'null':uuid(x)?'uuid':Array.isArray(x)?'array':obj(x)?'object':types.includes(typeof x)?typeof x:'other';
+    const out={};for(const k of fields)if(own(v,k)){const t=prior?v[k]:kind(v[k]);if(types.includes(t))out[k]=t;}
+    return out;
+  }
+  const prior=e.nativeLorebookEvidence;
+  if(isPersona){
+    if(prior?.kind==='persona-attach-shape')return {kind:'persona-attach-shape',request: schema(prior.request,true),response:schema(prior.response,true)};
+    if(!captureRaw)return null;
+    const request=e.requestCombined===true?schema(e.requestBody):null,response=schema(e.body);
+    return request!==null||response!==null?{kind:'persona-attach-shape',request,response}:null;
+  }
+  if(!ok)return null;
+  const b=e.body,source=prior?.kind==='chatbot-detail'?prior:null;
+  // Require the detail record's actual identity to agree with the endpoint.
+  const ownerVerified=source?source.ownerVerified===true:obj(b)&&ident(b.id)===ident(character[1]);
+  const flag=(v,k)=>typeof v?.[k]==='boolean'?v[k]:null;
+  const hasLorebooks=flag(source||b,source?'hasLorebooks':'has_lorebooks'),hasPrivateLorebook=flag(source||b,source?'hasPrivateLorebook':'has_private_lorebook');
+  const raw=source?source.books:b?.lorebooks;
+  const safeCount=v=>Number.isSafeInteger(v)&&v>=0?v:null;
+  const reportedCount=source?safeCount(source.reportedCount):Array.isArray(raw)?raw.length:raw?.redacted===true?safeCount(raw.count):null;
+  // The existing QoL reader verifies character.lorebooks as an array of
+  // objects with IDs. Do not interpret other shapes or missing fields.
+  const ids=Array.isArray(raw)&&raw.length<=16&&raw.every(x=>obj(x)&&ident(x.id))?raw.map(x=>ident(x.id)):null;
+  const books=ownerVerified&&ids!==null&&new Set(ids).size===ids.length&&reportedCount===ids.length?ids.map(id=>({id})):null;
+  return {kind:'chatbot-detail',ownerVerified,hasLorebooks,hasPrivateLorebook,reportedCount,books};
+}
+
 function applyNetworkPayloadPrivacy(event) {
   if (!event || event.type !== 'network') return { event, changed: false };
   let next = { ...event };
   let changed = false;
+  if (next.nativeLorebookEvidence !== undefined) {
+    const evidence=nativeLorebookWitness(next);
+    if(evidence)next.nativeLorebookEvidence=evidence;else delete next.nativeLorebookEvidence;
+    changed=true;
+  }
   const lore = applyLorebookNetworkPrivacy(next);
   next = lore.event; changed ||= lore.changed;
   const url = lorebookUrlFromEvent(next);
@@ -1624,6 +1673,13 @@ function quotaWitnessProjection(e){
 function enrichEvent(event) {
   if(event.type==='research'&&['quota-state-observed','quota-ui-observed'].includes(event.subtype))event=quotaWitnessProjection(event);
   let safe = sanitizeDeep(event);
+  if(safe.type==='network'){
+    // Derive the witness before the endpoint-specific privacy projection.
+    // No extra response reading or request, and no new event is emitted.
+    delete safe.nativeLorebookEvidence;
+    const evidence=nativeLorebookWitness(safe,true);
+    if(evidence)safe.nativeLorebookEvidence=evidence;
+  }
   safe = applyStateSnapshotPrivacy(safe).event;
   safe = applyNetworkPayloadPrivacy(safe).event;
   safe = applyNetworkIdentifierPrivacy(safe).event;

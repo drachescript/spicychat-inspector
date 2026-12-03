@@ -9,12 +9,13 @@
 <body class="inspector">
   <header class="topbar">
     <div>
-      <h1>SpicyChat Inspector <small id="version">v0.1.4</small></h1>
+      <h1>SpicyChat Inspector <small id="version">v0.1.23</small></h1>
       <p>Network · State · Performance · DOM · Errors · Signals</p>
     </div>
     <div class="actions">
       <a class="buttonLink" href="sct.html">Creator Tools</a>
       <a class="buttonLink" href="changelog.html" target="_blank" rel="noopener noreferrer">Changelog</a>
+      <a class="buttonLink" href="compare-recordings.html">Compare recordings</a>
       <button id="refresh">Refresh</button>
       <button id="export" class="primary">Export sanitized JSON.gz</button>
       <button id="clear" class="danger">Clear</button>
@@ -41,6 +42,9 @@
     <aside id="detail" class="detail"><div class="empty">Select an event to inspect it.</div></aside>
   </main>
   <script src="diagnostic-extensions.js"></script>
+  <script src="diagnostic-reporting.js"></script>
+  <script src="diagnostic-navigation.js"></script>
+  <script src="diagnostic-native-lorebooks.js"></script>
   <script src="inspector.js"></script>
 </body>
 </html>

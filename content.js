@@ -1,8 +1,8 @@
 (() => {
   // Static source stamp: never call the runtime manifest API from an injected
   // page script. The runtime API can disappear after a hot extension reload.
-  const INSPECTOR_VERSION = '0.1.22';
-  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.22-20261202-r2';
+  const INSPECTOR_VERSION = '0.1.23';
+  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.23-20261203-r1';
   const PAGE_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   // The main collector and the additive Driver-support probe are two IIFEs in
   // the same content-script world. Link their shutdowns by this *instance-local*
@@ -785,17 +785,28 @@ function inspectorRedactUrlsInText(value) {
     if (!eventBatchTimer) eventBatchTimer = setTimeout(flushEventQueue, EVENT_BATCH_MS);
   }
 
+  // Sample synchronous preparation/queue work only, not all capture CPU.
+  // Piggyback on existing page-pressure records; no new timer or request.
+  let emitSampleSerial=0,emitSampleCalls=0,emitSampleWallMs=0,emitSampleMaxMs=0,captureEpoch=1;
+  function inspectorSelfSample(){
+    const result={captureEpoch,sampleStride:32,sampledEmitCalls:emitSampleCalls,sampledEmitWallMs:emitSampleWallMs,maxSampledEmitWallMs:emitSampleCalls?emitSampleMaxMs:null,deliverySubmitted:eventEntriesSubmitted,deliveryStored:eventEntriesStored,deliveryNotStored:eventEntriesNotStored,deliveryUnconfirmed:eventEntriesUnconfirmed,deliveryPending:Math.max(0,eventEntriesSubmitted-eventEntriesStored-eventEntriesNotStored-eventEntriesUnconfirmed),queueDepth:eventQueue.length};
+    emitSampleCalls=0;emitSampleWallMs=0;emitSampleMaxMs=0;return result;
+  }
   function emit(event) {
     if (extensionContextInvalidated) return;
     if (settings?.sct && (event.type==='qol'||(event.type==='error'&&event.subtype==='inspector-bridge-health'))) { try { globalThis.SCI_SCT_CAPTURE?.ordinary(event); } catch (_) {} }
     if (!settings?.recording && event.type !== 'marker' && event.type !== 'marker-context' && event.pinned !== true) return;
+    const measure=!!settings?.recording&&!!settings?.capturePerformance&&(++emitSampleSerial%32===0);
+    const sampleStarted=measure?performance.now():0;
     try {
       const pageUrl = redactString(location.href);
       const prepared = privacySafeStateSnapshot(event);
       const payload = { ...prepared, ts: prepared.ts || Date.now(), pageId: PAGE_ID, pageUrl, ...(PAGE_ROLE ? { pageRole: PAGE_ROLE } : {}) };
       if (!payload.url) payload.url = pageUrl;
       queuePayload(sanitize(payload));
-    } catch (_) {}
+    } catch (_) {} finally {
+      if(measure){const elapsed=Math.max(0,performance.now()-sampleStarted);emitSampleCalls++;emitSampleWallMs+=elapsed;emitSampleMaxMs=Math.max(emitSampleMaxMs,elapsed);}
+    }
   }
 
   function currentHighDetailDomMode() {
@@ -2206,6 +2217,7 @@ function quotaGenerationMetadata(v){
     if (Number.isFinite(snapshot.domElements)) lastKnownDomElements = snapshot.domElements;
     if (Number.isFinite(snapshot.mountedMessages)) lastKnownMountedMessages = snapshot.mountedMessages;
     if (Number.isFinite(snapshot.jsHeapUsedBytes)) lastKnownJsHeapUsedBytes = snapshot.jsHeapUsedBytes;
+    snapshot.inspectorSelfSample=inspectorSelfSample();
     emit(snapshot);
     return snapshot;
   }
@@ -3710,11 +3722,14 @@ function quotaGenerationMetadata(v){
     const wasPerformanceCapture = !!previousSettings.capturePerformance;
     const nextSettings = { ...previousSettings, ...(changes.sci_settings.newValue || {}) };
     if (wasRecording && (!nextSettings.recording || !nextSettings.captureDom)) finishNativeNav('capture-disabled',false);
-    if (wasRecording && nextSettings.recording === false) flushTransientAggregates('recording-stopped');
+    if (wasRecording && nextSettings.recording === false) {
+      emit({type:'lifecycle',subtype:'recording-boundary',recording:false,captureEpoch});
+      flushTransientAggregates('recording-stopped');
+    }
     settings = nextSettings;
     configureSct(settings);
     if(wasRecording && !settings.recording){lastTierObservation=null;lastProfileRoles=[];lastProfileAt=0;lastResolvedTierKey=null;lastLoreWitness='';lastLoreForm=null;lastLoreSave=null;}
-    if(!wasRecording && settings.recording){observeNativeTier('recording-resumed');loreFormWitness('recording-resumed');}
+    if(!wasRecording && settings.recording){captureEpoch++;emitSampleCalls=0;emitSampleWallMs=0;emitSampleMaxMs=0;emit({type:"lifecycle",subtype:"recording-boundary",recording:true,captureEpoch});observeNativeTier('recording-resumed');loreFormWitness('recording-resumed');}
     if (wasQolInternals !== qolInternalsEnabled()) {
       qolTracesSeen=0; qolHandshakeResponses=0; qolLastTraceTs=0; qolHandshakeRequests=0; qolTraceCheckSerial++;
       emit({type:'performance',subtype:'qol-trace-capture-config',enabled:qolInternalsEnabled(),traceLevel:effectiveQolTraceLevel(),qolIdentity:passiveQolIdentity()});
@@ -3821,8 +3836,8 @@ function quotaGenerationMetadata(v){
   })();
   // Share the main collector's immutable source stamp; do not access runtime
   // manifest APIs from the Driver-support content-script probe.
-  const inspectorVersion = contentLifetime?.version || '0.1.22';
-  const inspectorBuildId = contentLifetime?.buildId || 'sci-content-0.1.22-20261202-r2';
+  const inspectorVersion = contentLifetime?.version || '0.1.23';
+  const inspectorBuildId = contentLifetime?.buildId || 'sci-content-0.1.23-20261203-r1';
 
   function stopStaleHeartbeat() {
     if (stopped) return;

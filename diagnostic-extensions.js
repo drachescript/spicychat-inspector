@@ -216,6 +216,34 @@ const SCI_DIAG = (() => {
     for(const [k,values] of Object.entries(schema.labels)){const v=p[k]??(k==='outcome'?e.outcome:null);if(values.includes(v))out[k]=v;}
     return out;
   }
+  // Audit only declared summary schemas. Unknown actions are not automatically
+  // protocol failures; other Inspector analysis paths may handle them.
+  function featureCompatibility(e) {
+    if(e?.type!=='qol'||!Object.hasOwn(featureSchemas,e.feature)||e.subtype==='trace-aggregate')return null;
+    const schema=featureSchemas[e.feature],p=e.payload||{},projected=compactFeature(e);
+    if(e.featureCompatibility && ['mapped','unmapped'].includes(e.featureCompatibility.status)){
+      const safe={status:e.featureCompatibility.status};for(const k of ['acceptedFields','rejectedFields','unknownFields'])safe[k]=Number.isSafeInteger(e.featureCompatibility[k])&&e.featureCompatibility[k]>=0&&e.featureCompatibility[k]<=100?e.featureCompatibility[k]:0;return safe;
+    }
+    if(!projected){return e.subtype==='feature-event'?{status:'unmapped',acceptedFields:0,rejectedFields:0,unknownFields:0}:null;}
+    let acceptedFields=0,rejectedFields=0,unknownFields=0;
+    for(const k of [...new Set([...schema.counts.split(' '),...schema.durations.split(' '),...schema.flags.split(' '),...Object.keys(schema.labels)].filter(Boolean))]){
+      if(!Object.hasOwn(p,k))continue;
+      if(p[k]===null||p[k]===undefined)unknownFields++;
+      else if(Object.hasOwn(projected,k)&&projected[k]===p[k])acceptedFields++;
+      else rejectedFields++;
+    }
+    return {status:'mapped',acceptedFields,rejectedFields,unknownFields};
+  }
+  function compatibilityReport(events){
+    const groups=new Map(),protocols=new Map();let observed=0,recognized=0,rejectedFields=0,unknownFields=0;
+    for(const e of events){if(e?.type!=='qol')continue;
+      const protocol=e.traceProtocol??e.payload?.protocolVersion??e.qolIdentity?.protocol;
+      const kind=['dragon-spicychat-qol-diagnostics-v1','dragon-spicychat-qol-diagnostics-v2','v1','v2'].includes(protocol)?protocol:protocol?'other':'not-observed';protocols.set(kind,(protocols.get(kind)||0)+1);
+      const p=featureCompatibility(e);if(!p)continue;observed++;if(p.status==='mapped')recognized++;rejectedFields+=p.rejectedFields;unknownFields+=p.unknownFields;
+      const g=groups.get(e.feature)||{feature:e.feature,mapped:0,unmapped:0,acceptedFields:0,rejectedFields:0,unknownFields:0};g[p.status]++;for(const k of ['acceptedFields','rejectedFields','unknownFields'])g[k]+=p[k];groups.set(e.feature,g);
+    }
+    return {observed,recognized,unmapped:observed-recognized,rejectedFields,unknownFields,protocols:Object.fromEntries(protocols),features:[...groups.values()],note:'Scoped to declared feature-summary schemas. Null means unknown. Unmapped does not mean incompatible with all Inspector analysis; protocol absence is not delivery failure. No arbitrary field names or payloads retained.'};
+  }
   function featureEvidence(events) {
     const groups=new Map();let observed=0;
     for(const e of events){const p=compactFeature(e);if(!p)continue;observed++;
@@ -251,5 +279,5 @@ const SCI_DIAG = (() => {
     const summaries=featureEvidence(events.filter(e=>e.feature==='exact-message-counts')).features.find(f=>f.feature==='exact-message-counts');
     return {detailed,aggregated,aggregateMarkers,failed,unknown,timedRequests,totalMs:timedRequests?totalMs:null,meanMs:timedRequests?totalMs/timedRequests:null,maxMs,ratingSummaries:summaries?.observed??0,latestRatingSummary:summaries?.recent.at(-1)??null,note:'Retained QoL background lookup observations, not unique global requests. HTTP success does not establish a usable rating. No rating values, bot IDs or response bodies collected. Missing summaries mean rating availability and response size are unknown.'};
   }
-  return {compactResearch,enrichResearch,quotaHistory,generationLifecycle,counterRecovery,compactFeature,featureEvidence,isCriticalSpeed,criticalSpeedEvidence,criticalDelivery,compactLookupNetwork,lookupEvidence,traceGroup};
+  return {compactResearch,enrichResearch,quotaHistory,generationLifecycle,counterRecovery,compactFeature,featureEvidence,isCriticalSpeed,criticalSpeedEvidence,criticalDelivery,compactLookupNetwork,lookupEvidence,traceGroup,featureCompatibility,compatibilityReport};
 })();

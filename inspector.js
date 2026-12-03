@@ -1387,91 +1387,13 @@ function buildLayoutShiftDiagnostics(events) {
     note:'No retained shift entries is not proof of zero shifts. Browser support, sampling, recording gaps, iframe exclusion and retention limit coverage. Browser drop reports are not summed because their counter scope may vary.'};
 }
 
-// Native navigation: only the fixed controls and bounded structural evidence.
-function nativeNavigationProjection(e) {
-  if(e?.type!=='dom'||!['native-navigation-click','native-navigation-result'].includes(e.subtype))return null;
-  if(!['sidebar','create','my-creations'].includes(e.control)||!Number.isSafeInteger(e.navigationRef)||e.navigationRef<1)return null;
-  const labels=['Create','My Creations','Create-dropdown','My Creations-dropdown','navigation-button-menu-toggle-desktop'];
-  const safeLabel=v=>labels.includes(v)?v:null;
-  const items={create:['Navigation-CreateChatbotLink','nav-create-lorebook','nav-create-rulebook','nav-create-group','Navigation-CreateVoiceLink'],'my-creations':['Navigation-MyChatbotsLink','Navigation-MyLorebooksLink','nav-my-rulebooks','Navigation-MyGroupChatsLink','Navigation-MyVoicesLink']};
-  const state=s=>{
-    if(!s||typeof s!=='object')return null;
-    const menus={};
-    for(const [k,allowed] of Object.entries(items)) {
-      const m=s.menus?.[k];if(!m||typeof m!=='object')continue;
-      const filter=a=>Array.isArray(a)?allowed.filter(id=>a.includes(id)):[];
-      menus[k]={present:m.present===true,label:safeLabel(m.label),ariaExpanded:typeof m.ariaExpanded==='boolean'?m.ariaExpanded:null,chevron:['up','down'].includes(m.chevron)?m.chevron:null,inlineItems:filter(m.inlineItems),outsideItems:filter(m.outsideItems)};
-    }
-    return {mode:['full','mini','unknown','unavailable'].includes(s.mode)?s.mode:'unknown',declaredWidthPx:Number.isFinite(s.declaredWidthPx)&&s.declaredWidthPx>=0&&s.declaredWidthPx<=10000?s.declaredWidthPx:null,menus};
-  };
-  const row={type:'dom',subtype:e.subtype,ts:e.ts,pageId:e.pageId,tabId:e.tabId,pageUrl:e.pageUrl||e.url,navigationRef:e.navigationRef,control:e.control};
-  if(e.subtype==='native-navigation-click')return {...row,label:safeLabel(e.label),before:state(e.before)};
-  return {...row,reason:['followup-sample','superseded','intervening-click','intervening-input','route-changed','capture-disabled','pagehide','freeze'].includes(e.reason)?e.reason:'unknown',elapsedMs:Number.isFinite(e.elapsedMs)&&e.elapsedMs>=0?e.elapsedMs:null,syntheticSidebarClicks:Number.isSafeInteger(e.syntheticSidebarClicks)&&e.syntheticSidebarClicks>=0&&e.syntheticSidebarClicks<=2?e.syntheticSidebarClicks:null,syntheticTargetClicks:Number.isSafeInteger(e.syntheticTargetClicks)&&e.syntheticTargetClicks>=0&&e.syntheticTargetClicks<=2?e.syntheticTargetClicks:null,after:state(e.after)};
-}
-function buildNativeNavigationDiagnostics(events) {
-  const byRef=new Map();let clicks=0,results=0,unpaired=0,ambiguous=0;
-  for(const e of events){const p=nativeNavigationProjection(e);if(!p)continue;
-    if(p.subtype==='native-navigation-click')clicks++;else results++;
-    if(!p.pageId){unpaired++;continue;}
-    const key=JSON.stringify([p.tabId??null,p.pageId,p.navigationRef]);
-    const row=byRef.get(key)||{click:null,result:null,duplicate:false};
-    const slot=p.subtype==='native-navigation-click'?'click':'result';if(row[slot])row.duplicate=true;else row[slot]=p;byRef.set(key,row);
-  }
-  const recent=[],history=new Map();let sampled=0,otherMenuChanged=0,miniToFull=0,miniTargetOpened=0,miniTargetClosed=0,priorToggle=0,priorPreserved=0,priorUnknown=0,crossModeOtherChanged=0;
-  const scope=e=>JSON.stringify([e.tabId??null,e.pageId,e.pageUrl??null]);
-  const openState=(s,k)=>{
-    const m=s?.menus?.[k];if(s?.mode!=='full'||!m?.present)return null;
-    // A disagreement between explicit indicators and mounted items is unknown.
-    const signals=[];if(typeof m.ariaExpanded==='boolean')signals.push(m.ariaExpanded);
-    if(m.chevron==='up'||m.chevron==='down')signals.push(m.chevron==='up');
-    if(m.inlineItems.length)signals.push(true);
-    return signals.length&&signals.every(v=>v===signals[0])?signals[0]:null;
-  };
-  const states=s=>Object.fromEntries(['create','my-creations'].map(k=>[k,openState(s,k)]));
-  // Process by click chronology, not the input array or result arrival order.
-  const rows=[...byRef.values()].sort((a,b)=>(a.click?.ts??a.result?.ts??0)-(b.click?.ts??b.result?.ts??0));
-  for(const r of rows){
-    const c=r.click,a=r.result,identity=c||a,k=scope(identity),prior=history.get(k);history.delete(k);
-    if(r.duplicate){ambiguous++;continue;}
-    if(!c||!a||c.control!==a.control||!Number.isFinite(c.ts)||!Number.isFinite(a.ts)||a.ts<c.ts||scope(c)!==scope(a)){unpaired++;continue;}
-    const before=c.before,after=a.after,changedMenus=[];
-    const valid=a.reason==='followup-sample'&&before&&after;
-    const comparable=valid&&before.mode===after.mode&&['full','mini'].includes(before.mode);
-    if(comparable){sampled++;
-      for(const menu of ['create','my-creations']){
-        const b=before.menus[menu],n=after.menus[menu];if(!b?.present||!n?.present)continue;
-        if(JSON.stringify([b.ariaExpanded,b.chevron,b.inlineItems,b.outsideItems])!==JSON.stringify([n.ariaExpanded,n.chevron,n.inlineItems,n.outsideItems]))changedMenus.push(menu);
-      }
-      if(c.control!=='sidebar'&&changedMenus.some(m=>m!==c.control))otherMenuChanged++;
-    }
-    // Retain only the explicitly observed state immediately before an observed collapse.
-    // Any subsequent tracked navigation action consumes or invalidates that reference.
-    if(valid&&c.control==='sidebar'&&before.mode==='full'&&after.mode==='mini')history.set(k,{ref:c.navigationRef,ts:a.ts,menus:states(before)});
-    let transition=null;
-    if(valid&&before.mode==='mini'&&after.mode==='full'&&c.control!=='sidebar'){
-      miniToFull++;
-      const final=states(after),observedPrior=prior&&prior.ts<=c.ts&&prior.ref+1===c.navigationRef?prior:null;
-      const previous=observedPrior?.menus?.[c.control]??null,current=final[c.control];
-      if(current===true)miniTargetOpened++;else if(current===false)miniTargetClosed++;
-      const relation=previous===null||current===null?'unknown':previous===current?'preserved':'toggled';
-      if(relation==='unknown')priorUnknown++;else if(relation==='preserved')priorPreserved++;else priorToggle++;
-      const other=c.control==='create'?'my-creations':'create';
-      const otherBefore=observedPrior?.menus?.[other]??null,otherAfter=final[other];
-      const otherRelation=otherBefore===null||otherAfter===null?'unknown':otherBefore===otherAfter?'preserved':'changed';
-      if(otherRelation==='changed')crossModeOtherChanged++;
-      transition={kind:'mini-to-full',priorCollapseRef:observedPrior?.ref??null,priorFullMenus:observedPrior?.menus??null,resultFullMenus:final,targetRelation:relation,otherMenu:other,otherRelation};
-    }
-    recent.push({ts:c.ts,pageId:c.pageId,tabId:c.tabId,navigationRef:c.navigationRef,control:c.control,label:c.label,before,after,reason:a.reason,elapsedMs:a.elapsedMs,syntheticSidebarClicks:a.syntheticSidebarClicks,syntheticTargetClicks:a.syntheticTargetClicks,comparable:!!comparable,changedMenus,transition});
-  }
-  return {clicks,results,unpaired,ambiguous,sampled,otherMenuChanged,miniToFull,miniTargetOpened,miniTargetClosed,priorToggle,priorPreserved,priorUnknown,crossModeOtherChanged,recent:recent.sort((a,b)=>b.ts-a.ts).slice(0,30),note:'Bounded DOM observations, not handler tracing. Width is declared CSS width; items are mounted (not proven visible). Mini state is unknown. A prior full state is linked only to the immediately preceding retained sidebar collapse in the same page/route; unseen changes remain possible. Closed target after mini activation is not proof of wrong-menu activation. Known synthetic control clicks are counted separately; their source is not proven.'};
-}
-
 function compactVersionProjection(e) {
+  const evidence=SCI_REPORT.project(e);if(evidence)return evidence;
   if(e.type==='dom'&&['native-navigation-click','native-navigation-result'].includes(e.subtype))return nativeNavigationProjection(e);
   if (e.type==='performance' && ['layout-shift-capability','layout-shift-batch'].includes(e.subtype)) return {type:e.type,subtype:e.subtype,ts:e.ts,pageId:e.pageId,pageUrl:e.pageUrl||e.url,layoutEpoch:e.layoutEpoch,status:e.status,entries:e.entries,observedEntries:e.observedEntries,omittedEntries:e.omittedEntries,browserReportedDrops:e.browserReportedDrops};
   if(e.type==='research')return researchProjection(e);
   if (e.type === 'qol') return decorateCompactProjection(e, {
-    type:e.type, subtype:e.subtype, ts:e.ts, sourceTs:e.sourceTs, receivedAt:e.receivedAt, pageId:e.pageId, tabId:e.tabId, pageUrl:e.pageUrl||e.url,
+    type:e.type, subtype:e.subtype, ts:e.ts, featureCompatibility:SCI_DIAG.featureCompatibility(e), sourceTs:e.sourceTs, receivedAt:e.receivedAt, pageId:e.pageId, tabId:e.tabId, pageUrl:e.pageUrl||e.url,
     qolVersion:e.qolVersion, qolBuild:e.qolBuild, qolSessionId:e.qolSessionId, traceSessionId:e.traceSessionId, qolTraceGroup:e.qolTraceGroup, traceProtocol:e.traceProtocol,
     traceSeq:e.traceSeq, traceSequenceGapBefore:e.traceSequenceGapBefore, traceBatchIndex:e.traceBatchIndex, traceBatchSize:e.traceBatchSize, transport:e.transport,
     feature:e.feature, module:e.module, category:e.category, operation:e.operation, operationId:e.operationId, parentOperationId:e.parentOperationId,
@@ -1500,7 +1422,7 @@ function compactVersionProjection(e) {
   if (e.type === 'lifecycle' && e.subtype === 'route-change') return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.to || e.url, from:e.from, to:e.to };
   if (e.type === 'lifecycle' && e.subtype === 'visibility-change') return {type:e.type,subtype:e.subtype,ts:e.ts,pageId:e.pageId,tabId:e.tabId,visibilityState:e.visibilityState || e.interaction?.visibilityState,pageUrl:e.pageUrl||e.url};
   if (e.type === 'lifecycle' && /^(page-show|page-hide|page-freeze|page-resume)$/.test(e.subtype || '')) return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, persisted:e.persisted===true };
-  if (e.type === 'performance' && e.subtype === 'page-pressure') return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.url, reason:e.reason, pressureSampleMode:e.pressureSampleMode, pressureSamplerVersion:e.pressureSamplerVersion, pressureCacheDecision:e.pressureCacheDecision, cachedMeasurementAgeMs:e.cachedMeasurementAgeMs, relatedRequestId:e.relatedRequestId, generationResponseTs:e.generationResponseTs, backendDurationMs:e.backendDurationMs, actualDelayMs:e.actualDelayMs, coalescedGenerations:e.coalescedGenerations, spikeId:e.spikeId, domElements:e.domElements, mountedMessages:e.mountedMessages, mountedMessageKind:e.mountedMessageKind, jsHeapUsedBytes:e.jsHeapUsedBytes, jsHeapTotalBytes:e.jsHeapTotalBytes, resourceEntries:e.resourceEntries, resourceTimingCapacityHint:e.resourceTimingCapacityHint });
+  if (e.type === 'performance' && e.subtype === 'page-pressure') return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.url, reason:e.reason, inspectorSelfSample:SCI_REPORT.selfSample(e.inspectorSelfSample), pressureSampleMode:e.pressureSampleMode, pressureSamplerVersion:e.pressureSamplerVersion, pressureCacheDecision:e.pressureCacheDecision, cachedMeasurementAgeMs:e.cachedMeasurementAgeMs, relatedRequestId:e.relatedRequestId, generationResponseTs:e.generationResponseTs, backendDurationMs:e.backendDurationMs, actualDelayMs:e.actualDelayMs, coalescedGenerations:e.coalescedGenerations, spikeId:e.spikeId, domElements:e.domElements, mountedMessages:e.mountedMessages, mountedMessageKind:e.mountedMessageKind, jsHeapUsedBytes:e.jsHeapUsedBytes, jsHeapTotalBytes:e.jsHeapTotalBytes, resourceEntries:e.resourceEntries, resourceTimingCapacityHint:e.resourceTimingCapacityHint });
   if (e.type === 'performance' && e.subtype === 'resource-timing-buffer-full') return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.url, configuredSize:e.configuredSize, resourceEntries:e.resourceEntries, clearAttempted:e.clearAttempted, cleared:e.cleared, clearError:e.clearError, occurrence:e.occurrence, suppressedSinceLast:e.suppressedSinceLast };
   if (e.type === 'dom' && e.subtype === 'mutation-batch') return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.url, stats:{ totalMutations:e.stats?.totalMutations||0, qolRelated:e.stats?.qolRelated||0, qolOwned:e.stats?.qolOwned||0, noOp:e.stats?.noOp||0, researchStatusMutations:e.stats?.researchStatusMutations||0, messageNodesAdded:e.stats?.messageNodesAdded||0, messageNodesRemoved:e.stats?.messageNodesRemoved||0, mountedMessages:e.stats?.mountedMessages, observerCallbacks:e.stats?.observerCallbacks||0, inspectorObserverMs:e.stats?.inspectorObserverMs||0, inspectorObserverWallMs:e.stats?.inspectorObserverWallMs, observerTimingContaminatedCallbacks:e.stats?.observerTimingContaminatedCallbacks||0, observerTimingContaminatedWallMs:e.stats?.observerTimingContaminatedWallMs||0, inspectorFlushMs:e.stats?.inspectorFlushMs||0, largeDomMode:e.stats?.largeDomMode===true, fastModeUsed:e.stats?.fastModeUsed===true, fastModeCallbacks:e.stats?.fastModeCallbacks||0, fastModeMutations:e.stats?.fastModeMutations||0, budgetSkippedMutationRecords:e.stats?.budgetSkippedMutationRecords||0, budgetExceededCallbacks:e.stats?.budgetExceededCallbacks||0, recordLimitCallbacks:e.stats?.recordLimitCallbacks||0, fastModeReasons:(e.stats?.fastModeReasons||[]).slice(0,6), maxObserverCallbackMs:e.stats?.maxObserverCallbackMs||0, observerCallbacksOver16ms:e.stats?.observerCallbacksOver16ms||0, observerCallbacksOver50ms:e.stats?.observerCallbacksOver50ms||0, topPatterns:(e.stats?.topPatterns||[]).slice(0,8) } });
   if (e.type === 'performance' && (e.subtype === 'long-task' || e.subtype === 'long-animation-frame')) return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, entryStartTs:e.entryStartTs, entryEndTs:e.entryEndTs, startTimeMs:e.startTimeMs, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, durationMs:e.durationMs||0, blockingDurationMs:e.blockingDurationMs||0, researchExport:e.researchExport||null, scripts:e.subtype==='long-animation-frame'?(e.scripts||[]).slice(0,3):undefined, inputCorrelation:e.inputCorrelation||null, qolOperationOverlapAtCapture:e.subtype==='long-task'?hasCaptureTimeQolOverlap(e):undefined, attribution:e.attribution||null, pageUrl:e.pageUrl || e.url, url:e.url || e.pageUrl });
@@ -1536,11 +1458,12 @@ function compactVersionProjection(e) {
   if (e.type === 'network' && (/(?:request|response|error|incomplete)$/.test(e.subtype || '') || e.requestCombined === true)) {
     const out = decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, responseReceivedAt:e.responseReceivedAt, requestStartedAt:e.requestStartedAt, requestCombined:e.requestCombined===true, requestId:e.requestId, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl, url:e.url, finalUrl:e.finalUrl, requestedUrl:e.requestedUrl, method:e.method, status:e.status, durationMs:e.durationMs||0, responseChars:e.responseChars||0, contentLength:e.contentLength??null, responseFingerprint:e.responseFingerprint, requestFingerprint:e.requestFingerprint, errorCode:e.errorCode, dailyCapEvidence:isKnownDailyMessageLimitEvent(e), authInvalidToken:e.authInvalidToken===true, statusZeroHint:e.statusZeroHint, browserObserver:e.browserObserver===true, eventName:e.subtype==='browser-character-rating-response'?e.eventName:undefined, botId:e.subtype==='browser-character-rating-response'?e.botId:undefined, rating:e.subtype==='browser-character-rating-response'?e.rating:undefined, initiator:e.initiator, networkMeta:e.networkMeta, signals:(e.signals||[]).slice(0,30) });
     const label = endpointLabel(e);
+    const loreWitness=SCI_LORE.nativeLorebookWitness(e);if(loreWitness)out.nativeLorebookEvidence=loreWitness;
     if (/\/lorebooks(?:\/|$)/i.test(label) && /response$/.test(e.subtype||'')) out.loreObservedRequestStart=loreRequestStart(e);
     const reqBody = requestBodyOf(e);
     if (isQuotaGenerationResponse(e)) {out.quotaHeaders=quotaHeaders(e);Object.assign(out,quotaTierProjection(e));}
     if (Number(e.status) === 429) out.errorCode = quotaErrorCode(e);
-    if (/(?:^|\/)chat$/.test(label) && reqBody && typeof reqBody==='object') out.requestBody={ inference_model:reqBody.inference_model??null, inference_settings:reqBody.inference_settings||null, conversation_id:reqBody.conversation_id??null, character_id:reqBody.character_id??null, alt_message_id:reqBody.alt_message_id, continue_chat:reqBody.continue_chat };
+    if (/(?:^|\/)chat$/.test(label) && reqBody && typeof reqBody==='object') out.requestBody={ inference_model:reqBody.inference_model??null, inference_settings:reqBody.inference_settings||null, conversation_id:reqBody.conversation_id??null, character_id:reqBody.character_id??null, user_persona_id:SCI_LORE.identity(reqBody.user_persona_id), alt_message_id:reqBody.alt_message_id, continue_chat:reqBody.continue_chat };
     else if (/\/spicychat-prod\/ratings\/?$/i.test(label) && reqBody && typeof reqBody==='object') out.requestBody={ itemId:reqBody.itemId??null, rating:reqBody.rating??null, cascadeCreate:reqBody.cascadeCreate??null };
     if (/\/multi_search\/?$/i.test(label)) {
       if(reqBody?.searches)out.requestBody={searches:reqBody.searches.map(x=>({requestedCharacterIds:x.requestedCharacterIds??null}))};
@@ -1588,9 +1511,9 @@ async function readExportSnapshot(db, button, pseudonymize) {
   return {projected,eventParts,firstTs,lastTs,scanned};
 }
 
-function summarizeExportSnapshot({projected,firstTs,lastTs,scanned:total}) {
-  const summary = buildSummary(projected, {firstTs,lastTs});
-  return { eventCount: total, firstTs, lastTs, durationMs: firstTs != null && lastTs != null ? Math.max(0,lastTs-firstTs) : 0, ...buildVersionDiagnostics(projected), quickDislike: summary.quickDislike, recommendationFeedback: summary.recommendationFeedback, nativeCharacterRating:summary.nativeCharacterRating, feedbackTransactionTimeline:summary.feedbackTransactionTimeline, apiEndpointInventory:summary.apiEndpointInventory, nativeMemoryProbe:summary.nativeMemoryProbe, messageBookmarkDiagnostics:summary.messageBookmarkDiagnostics, pageStartupSessions:summary.pageStartupSessions, pageStartupCost:summary.pageStartupCost, pageSessionComparison:summary.pageSessionComparison, lorebookOperations:summary.lorebookOperations, lorebookImportResearch:summary.lorebookImportResearch, generationQuotaResearch:summary.generationQuotaResearch, chatExportResearch:summary.chatExportResearch, favoritesCoverage:summary.favoritesCoverage, inspectorWorkerActivity:summary.inspectorWorkerActivity, qolTraceAvailability:summary.qolTraceAvailability,     rateLimits:summary.rateLimits, researchExport:summary.researchExport, captureConfidence:summary.captureConfidence, performanceByContext:summary.performanceByContext, domRepetition:summary.domRepetition, messageRemountPressure:summary.messageRemountPressure, diagnosticConsistencyWarnings: summary.diagnosticConsistencyWarnings, listingRefill: buildListingRefillDiagnostics(projected), captureHealth: summary.captureHealth, scrollAndInput: summary.scrollAndInput, layoutShiftDiagnostics:summary.layoutShiftDiagnostics, longTaskAttribution: summary.longTaskAttribution, generationRender: buildGenerationRenderDiagnostics(projected), recentPerformance: buildRecentPerformanceComparison(projected), pageHotspots: buildPageInstanceHotspots(projected), pagePressureGrowth: buildPagePressureGrowthDiagnostics(projected), autoLagSpikes: projected.filter(e=>e.type==='performance'&&e.subtype==='auto-lag-spike').length, summary };
+function summarizeExportSnapshot({projected,firstTs,lastTs,scanned:total,retentionLimit=null}) {
+  const summary = buildSummary(projected, {firstTs,lastTs,retainedEvents:total,retentionLimit,scope:"full-retained-projection"});
+  return { eventCount: total, firstTs, lastTs, durationMs: firstTs != null && lastTs != null ? Math.max(0,lastTs-firstTs) : 0, ...buildVersionDiagnostics(projected), quickDislike: summary.quickDislike, recommendationFeedback: summary.recommendationFeedback, nativeCharacterRating:summary.nativeCharacterRating, feedbackTransactionTimeline:summary.feedbackTransactionTimeline, apiEndpointInventory:summary.apiEndpointInventory, nativeMemoryProbe:summary.nativeMemoryProbe, messageBookmarkDiagnostics:summary.messageBookmarkDiagnostics, pageStartupSessions:summary.pageStartupSessions, pageStartupCost:summary.pageStartupCost, pageSessionComparison:summary.pageSessionComparison, lorebookOperations:summary.lorebookOperations, nativeLorebookResearch:summary.nativeLorebookResearch, lorebookImportResearch:summary.lorebookImportResearch, generationQuotaResearch:summary.generationQuotaResearch, chatExportResearch:summary.chatExportResearch, favoritesCoverage:summary.favoritesCoverage, inspectorWorkerActivity:summary.inspectorWorkerActivity, qolTraceAvailability:summary.qolTraceAvailability,     rateLimits:summary.rateLimits, researchExport:summary.researchExport, captureConfidence:summary.captureConfidence, performanceByContext:summary.performanceByContext, domRepetition:summary.domRepetition, messageRemountPressure:summary.messageRemountPressure, diagnosticConsistencyWarnings: summary.diagnosticConsistencyWarnings, listingRefill: buildListingRefillDiagnostics(projected), captureHealth: summary.captureHealth, scrollAndInput: summary.scrollAndInput, layoutShiftDiagnostics:summary.layoutShiftDiagnostics, longTaskAttribution: summary.longTaskAttribution, generationRender: buildGenerationRenderDiagnostics(projected), recentPerformance: buildRecentPerformanceComparison(projected), pageHotspots: buildPageInstanceHotspots(projected), pagePressureGrowth: buildPagePressureGrowthDiagnostics(projected), autoLagSpikes: projected.filter(e=>e.type==='performance'&&e.subtype==='auto-lag-spike').length, summary };
 }
 
 
@@ -3447,7 +3370,7 @@ function loreResearchEndpoint(e){
 function loreResearchReadRows(e){
   const body=e.body;if(!Array.isArray(body?.entries))return null;
   // Older projections have sparse arrays; never treat them as verified IDs.
-  return {num_entries:body.num_entries??null,entries:Array.from(body.entries.slice(0,1000),x=>({id:typeof x?.id==='string'&&x.id.length<=128&&!/^\[.*\]$/.test(x.id)?x.id:null})),entryProjectionTruncated:body.entryProjectionTruncated===true||body.entries.length>1000};
+  return {num_entries:body.num_entries??null,entries:Array.from(body.entries.slice(0,1000),x=>({id:typeof x?.id==='string'&&x.id.length<=128&&!/^\[.*\]$/.test(x.id)?x.id:null,...SCI_LORE.entryMetadata(x)})),entryProjectionTruncated:body.entryProjectionTruncated===true||body.entries.length>1000};
 }
 function buildLorePaginationResearch(events){
   const rows=[],seen=new Set();
@@ -4304,6 +4227,7 @@ function buildSummary(events, captureBounds = null) {
     invalidTokenAttribution[k] = (invalidTokenAttribution[k] || 0) + 1;
   }
 
+  const researchExport = buildResearchExportDiagnostics(events);
   const counterDriver = buildCounterDriverDiagnostics(events);
   const qolTrace = buildQolTraceDiagnostics(events);
   // Final export-time interval reconstruction is more reliable than provisional
@@ -4328,6 +4252,9 @@ function buildSummary(events, captureBounds = null) {
 
   return {
     totalEvents: events.length,
+    recordingCoverage: SCI_REPORT.coverage(events,captureBounds,captureHealth,researchExport?.runDiagnostics),
+    inspectorSelfPerformance: SCI_REPORT.selfPerformance(events,captureHealth),
+    diagnosticProtocolCompatibility: SCI_DIAG.compatibilityReport(events),
     attributionCounts,
     qolTelemetry: {
       count: qolEvents.length,
@@ -4364,6 +4291,7 @@ function buildSummary(events, captureBounds = null) {
     pageStartupCost,
     pageSessionComparison,
     lorebookOperations,
+    nativeLorebookResearch: SCI_LORE.report(events),
     lorebookImportResearch: buildLorebookImportResearch(events),
     generationQuotaResearch: buildGenerationQuotaResearch(events, captureBounds),
     chatExportResearch: buildChatExportResearch(events),
@@ -4375,7 +4303,7 @@ function buildSummary(events, captureBounds = null) {
     performanceByContext,
     domRepetition,
     severeFreezeTimeline,
-    researchExport: buildResearchExportDiagnostics(events),
+    researchExport,
     qolDislikeHelperLatency,
     counterDriver,
     qolTrace,
@@ -4425,7 +4353,7 @@ function buildSummary(events, captureBounds = null) {
 }
 
 function renderOverview() {
-  const s = buildSummary(allEvents);
+  const s = buildSummary(allEvents,{scope:"ui-sample",retainedEvents:storedTotal});
   const chips = [
     ['Stored events', storedTotal.toLocaleString()], ['Loaded sample', s.totalEvents.toLocaleString()], ['Network', s.networkResponses.toLocaleString()], ['Errors', s.errors], ['Tracker-block noise', s.trackerNoiseErrors],
     ['Slow ≥1s', s.slowRequests], ['Long tasks', `${s.longTasks} / ${(s.longTaskTotalMs/1000).toFixed(1)}s`], ['LoAFs', `${s.longAnimationFrames} / ${(s.longAnimationFrameBlockingMs/1000).toFixed(1)}s block`], ['3rd-party resources', s.thirdPartyResources],
@@ -4437,6 +4365,10 @@ function renderOverview() {
   if (s.nativeCharacterRating?.confirmedByBrowserObserver) chips.push(['Native Dislike events', `${s.nativeCharacterRating.successes}/${s.nativeCharacterRating.confirmedByBrowserObserver} HTTP 2xx`]);
   if (s.qolTrace?.operations?.count) chips.push(['QoL trace ops', s.qolTrace.operations.count]);
   const extra = [];
+  const cov=s.recordingCoverage,own=s.inspectorSelfPerformance,compat=s.diagnosticProtocolCompatibility;
+  extra.push(`<div><strong>Retained evidence:</strong> ${esc(cov.status)} · ${cov.documentsWithoutObservedStart} document(s) without observed start · ${esc(cov.issues.join(", ")||"no explicit limitations")}.</div>`);
+  if(own.pressureSamples)extra.push(`<div><strong>Inspector sampled overhead:</strong> ${own.sampledEmitCalls??"unknown"} timed emit calls · ${own.meanSampledEmitWallMs===null?"unknown":own.meanSampledEmitWallMs.toFixed(3)+" ms mean"} · ${own.deliveryUnconfirmed??"unknown"} unconfirmed entries at latest samples. Not total CPU.</div>`);
+  if(compat.observed)extra.push(`<div><strong>Feature diagnostic compatibility:</strong> ${compat.recognized}/${compat.observed} mapped feature markers · ${compat.rejectedFields} rejected known fields · ${compat.unknownFields} null known fields. Unmapped is not necessarily unsupported.</div>`);
   if(s.generationQuotaResearch?.observedResponses){const q=s.generationQuotaResearch;extra.push(`<div><strong>Generation quota research:</strong> ${q.successfulResponses} successful response(s) · ${q.rateLimitedResponses} HTTP 429 · observed rolling 24h peak ${q.windows['24h'].peak} · ${q.recoveryEpisodes.length} observed recovery episode(s). <em>Support-reported quota reference; local observations do not establish actual reset time or countdown.</em></div>`);}
   if(s.generationQuotaResearch?.tierResearch){const t=s.generationQuotaResearch.tierResearch;if(t.tierObservations||t.profileObservations||t.responsesWithKnownTier)extra.push(`<div><strong>Subscription tier evidence:</strong> ${t.responsesWithKnownTier} generation response(s) with observed tier · ${t.responsesWithoutKnownTier} unknown · ${t.knownLabelTransitions} observed label change(s) · ${t.profilesWithRole}/${t.profileObservations} profile response(s) with allowlisted role evidence · ${t.responseEvidenceCounts['conflicting-tier-evidence-at-response']||0} conflicting generation observation(s). Resolved profile tier evidence: ${Object.entries(t.resolvedProfileTierCounts||{}).map(([tier,n])=>`${esc(tier)} ×${n}`).join(' · ')||'not observed'}. <em>Role mapping is support-confirmed; actual account usage remains unknown.</em></div>`);}
   if(s.generationQuotaResearch?.captureAvailability){const a=s.generationQuotaResearch.captureAvailability;extra.push(`<div><strong>Quota observation coverage:</strong> native responses ${esc(a.generationResponses)} · QoL state ${esc(a.quotaSnapshots)} · quota button ${esc(a.quotaButton)}. <em>Server account usage unavailable; no observations do not mean zero usage.</em></div>`);}
@@ -4449,6 +4381,7 @@ function renderOverview() {
   if(s.lorebookImportResearch?.paginationResearch?.readsWithEntryArrays){const p=s.lorebookImportResearch.paginationResearch,b=p.largestCompleteSequences[0];extra.push(`<div><strong>Lorebook pagination:</strong> ${p.entryCursorReads} entry-cursor reads · ${p.completeObservedSequences} candidate sequences with complete observed ID coverage${b?` · largest ${b.uniqueEntries}/${b.expectedEntries} entries`:''} · ${p.rapidIdenticalHeadPairs} rapid repeated heads. <em>Does not verify saved backup or exact cursor values.</em></div>`);}
   if(s.lorebookImportResearch?.successfulCreates){const l=s.lorebookImportResearch;extra.push(`<div><strong>Lorebook import research:</strong> ${l.successfulCreates} successful create response(s) · ${l.gapCount} gaps ≥30s · ${Math.round(l.gapTotalMs/1000)}s in those gaps. <em>Visibility and reload correlations are not evidence of automatic resume.</em></div>`);}
   if(s.chatExportResearch?.historyResponses || s.chatExportResearch?.resourceOnlyObservations || s.chatExportResearch?.reportedOperations?.length){const x=s.chatExportResearch;extra.push(`<div><strong>Chat export research:</strong> ${x.historyResponses} history response(s) · ${x.resourceOnlyObservations} additional resource-only observation(s) · ${x.reportedOperations.length} reported export operation(s). <em>History traffic may be native; only explicit markers establish export outcomes.</em></div>`);}
+  if(s.nativeLorebookResearch?.observed){const l=s.nativeLorebookResearch;extra.push(`<div><strong>Native Lorebook research:</strong> ${l.inventory.distinctObservedEntries} observed entries in ${l.inventory.books} books · ${l.attachments.successfulResponses} successful Persona attach responses · ${l.generation.priorPersonaAttachResponse} generation responses with prior Persona attachment evidence · ${l.chatbot?.observedResponses??0} Chatbot detail observations · ${l.attachments.shapeWitnesses??0} Persona schema witnesses. <em>Native activation, effective attachments and token allocation remain unknown.</em></div>`);}
   if(s.lorebookOperations?.observedRequests){
     const l=s.lorebookOperations,c=l.byOperation||{};
     extra.push(`<div><strong>Lorebook operations:</strong> ${l.observedRequests} observed API response(s) across ${l.booksObserved} book(s) · ${c['create-entry']||0} entry creations · ${c['load-book-and-entries']||0} book/entry reads · ${c['update-entry']||0} entry updates · ${l.errors} failed requests${l.observedCursorLoads?` · ${l.observedCursorLoads} cursor-bearing read(s)`:''}${l.medianSuccessfulCreateSpacingMs!=null?` · median entry creation spacing ${l.medianSuccessfulCreateSpacingMs}ms`:''}${l.adjacentCreateToLoadPairs?` · ${l.adjacentCreateToLoadPairs} reads within 5s after an entry POST (median delay ${l.medianCreateToLoadMs}ms)`:''}. <em>Nearby requests do not prove an automatic refresh; reported totals do not verify backup completeness. Details are in the export.</em></div>`);
@@ -5213,6 +5146,7 @@ function sanitizeNetworkPayloadForExport(value,{url,role,status}){
 function applyNetworkExportPrivacy(event){
   if(!event||event.type!=='network')return event;
   const safe={...event},url=exportLorebookUrl(safe),subtype=String(safe.subtype||'');
+  if(safe.nativeLorebookEvidence!==undefined){const witness=SCI_LORE.nativeLorebookWitness(safe);if(witness)safe.nativeLorebookEvidence=witness;else delete safe.nativeLorebookEvidence;}
   if(isLorebookApiExportUrl(url)){
     for(const field of ['body','requestBody']){
       if(safe[field]==null)continue;
@@ -5319,8 +5253,10 @@ async function exportJson() {
     db.close(); db=null;
     const total=snapshot.scanned;
     button.textContent='Summarizing diagnostics…';
-    const fullCaptureVersions=sanitizeForExport(summarizeExportSnapshot(snapshot));
-    const recentSampleSummary=buildSummary(sanitizeForExport(recentSample));
+    let retentionLimit=null;
+    try { retentionLimit=(await msg({type:"SCI_GET_SETTINGS"})).settings?.maxEvents??null; } catch(_) {}
+    const fullCaptureVersions=sanitizeForExport(summarizeExportSnapshot({...snapshot,retentionLimit}));
+    const recentSampleSummary=buildSummary(sanitizeForExport(recentSample),{scope:"ui-sample",retainedEvents:total,retentionLimit});
     const meta = {
       exportedAt: new Date().toISOString(), extension: 'SpicyChat Inspector', version, shareSafePseudonymized:shareSafe,
       storedEvents: total,
