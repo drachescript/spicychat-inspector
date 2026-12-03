@@ -11,3 +11,7 @@ The canonical release version is `manifest.json`'s `version`, with a matching ne
 The automated Python builder mirrors the local BAT package selection, Firefox manifest conversion (existing AMO ID, desktop and Android 142+), and reviewed attribution fixes. It refuses changed attribution patterns or unreviewed background import ordering rather than shipping an unverified conversion. The original local BAT tools remain independent and unchanged.
 
 To build locally from a clean checkout with Python 3: `python3 scripts/build_inspector.py`. Output is written to `dist/`. GitHub ZIPs are unsigned browser-extension packages, not automatic Chrome Web Store or AMO submissions.
+
+### Manifest formatting
+
+CI normalizes valid manifest JSON to UTF-8 without BOM, two-space indentation and LF with one final newline before validation. The tested repair is committed to main, then a fresh build is dispatched before publishing. Run `python3 scripts/normalize_manifest.py` locally or use `--check` to verify. Invalid or ambiguous JSON is rejected; no permissions, version, fields or array ordering are guessed or changed. The local BAT builders remain unchanged.

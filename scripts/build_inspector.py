@@ -157,6 +157,8 @@ def verify(path, version, target, expected=None):
         require(z.testzip() is None, "ZIP integrity failure")
         files = {n: z.read(n) for n in names}
     require(REQUIRED <= files.keys(), "Incomplete Inspector ZIP")
+    from normalize_manifest import canonical_bytes
+    require(files["manifest.json"] == canonical_bytes(files["manifest.json"]), "ZIP manifest formatting is not canonical")
     manifest = json.loads(files["manifest.json"])
     require(manifest.get("version") == version and manifest.get("name") == NAME and manifest.get("manifest_version") == 3,
             "ZIP identity or version mismatch")
