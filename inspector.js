@@ -909,6 +909,7 @@ function summary(e) {
   }
   if (e.type === 'websocket') return `${e.subtype || ''} ${e.url || ''}`.trim();
   if (e.type === 'dom') {
+    if(e.subtype==='native-navigation-click'||e.subtype==='native-navigation-result')return `${e.subtype} · ${e.control||'unknown'} · ${e.before?.mode||e.after?.mode||'unknown'}${e.reason?' · '+e.reason:''}`;
     if (e.subtype === 'mutation-batch' && e.stats) {
       const p = e.stats.topPatterns?.[0];
       const bits = [`${e.stats.totalMutations || 0} changes`];
@@ -1386,12 +1387,92 @@ function buildLayoutShiftDiagnostics(events) {
     note:'No retained shift entries is not proof of zero shifts. Browser support, sampling, recording gaps, iframe exclusion and retention limit coverage. Browser drop reports are not summed because their counter scope may vary.'};
 }
 
+// Native navigation: only the fixed controls and bounded structural evidence.
+function nativeNavigationProjection(e) {
+  if(e?.type!=='dom'||!['native-navigation-click','native-navigation-result'].includes(e.subtype))return null;
+  if(!['sidebar','create','my-creations'].includes(e.control)||!Number.isSafeInteger(e.navigationRef)||e.navigationRef<1)return null;
+  const labels=['Create','My Creations','Create-dropdown','My Creations-dropdown','navigation-button-menu-toggle-desktop'];
+  const safeLabel=v=>labels.includes(v)?v:null;
+  const items={create:['Navigation-CreateChatbotLink','nav-create-lorebook','nav-create-rulebook','nav-create-group','Navigation-CreateVoiceLink'],'my-creations':['Navigation-MyChatbotsLink','Navigation-MyLorebooksLink','nav-my-rulebooks','Navigation-MyGroupChatsLink','Navigation-MyVoicesLink']};
+  const state=s=>{
+    if(!s||typeof s!=='object')return null;
+    const menus={};
+    for(const [k,allowed] of Object.entries(items)) {
+      const m=s.menus?.[k];if(!m||typeof m!=='object')continue;
+      const filter=a=>Array.isArray(a)?allowed.filter(id=>a.includes(id)):[];
+      menus[k]={present:m.present===true,label:safeLabel(m.label),ariaExpanded:typeof m.ariaExpanded==='boolean'?m.ariaExpanded:null,chevron:['up','down'].includes(m.chevron)?m.chevron:null,inlineItems:filter(m.inlineItems),outsideItems:filter(m.outsideItems)};
+    }
+    return {mode:['full','mini','unknown','unavailable'].includes(s.mode)?s.mode:'unknown',declaredWidthPx:Number.isFinite(s.declaredWidthPx)&&s.declaredWidthPx>=0&&s.declaredWidthPx<=10000?s.declaredWidthPx:null,menus};
+  };
+  const row={type:'dom',subtype:e.subtype,ts:e.ts,pageId:e.pageId,tabId:e.tabId,pageUrl:e.pageUrl||e.url,navigationRef:e.navigationRef,control:e.control};
+  if(e.subtype==='native-navigation-click')return {...row,label:safeLabel(e.label),before:state(e.before)};
+  return {...row,reason:['followup-sample','superseded','intervening-click','intervening-input','route-changed','capture-disabled','pagehide','freeze'].includes(e.reason)?e.reason:'unknown',elapsedMs:Number.isFinite(e.elapsedMs)&&e.elapsedMs>=0?e.elapsedMs:null,syntheticSidebarClicks:Number.isSafeInteger(e.syntheticSidebarClicks)&&e.syntheticSidebarClicks>=0&&e.syntheticSidebarClicks<=2?e.syntheticSidebarClicks:null,syntheticTargetClicks:Number.isSafeInteger(e.syntheticTargetClicks)&&e.syntheticTargetClicks>=0&&e.syntheticTargetClicks<=2?e.syntheticTargetClicks:null,after:state(e.after)};
+}
+function buildNativeNavigationDiagnostics(events) {
+  const byRef=new Map();let clicks=0,results=0,unpaired=0,ambiguous=0;
+  for(const e of events){const p=nativeNavigationProjection(e);if(!p)continue;
+    if(p.subtype==='native-navigation-click')clicks++;else results++;
+    if(!p.pageId){unpaired++;continue;}
+    const key=JSON.stringify([p.tabId??null,p.pageId,p.navigationRef]);
+    const row=byRef.get(key)||{click:null,result:null,duplicate:false};
+    const slot=p.subtype==='native-navigation-click'?'click':'result';if(row[slot])row.duplicate=true;else row[slot]=p;byRef.set(key,row);
+  }
+  const recent=[],history=new Map();let sampled=0,otherMenuChanged=0,miniToFull=0,miniTargetOpened=0,miniTargetClosed=0,priorToggle=0,priorPreserved=0,priorUnknown=0,crossModeOtherChanged=0;
+  const scope=e=>JSON.stringify([e.tabId??null,e.pageId,e.pageUrl??null]);
+  const openState=(s,k)=>{
+    const m=s?.menus?.[k];if(s?.mode!=='full'||!m?.present)return null;
+    // A disagreement between explicit indicators and mounted items is unknown.
+    const signals=[];if(typeof m.ariaExpanded==='boolean')signals.push(m.ariaExpanded);
+    if(m.chevron==='up'||m.chevron==='down')signals.push(m.chevron==='up');
+    if(m.inlineItems.length)signals.push(true);
+    return signals.length&&signals.every(v=>v===signals[0])?signals[0]:null;
+  };
+  const states=s=>Object.fromEntries(['create','my-creations'].map(k=>[k,openState(s,k)]));
+  // Process by click chronology, not the input array or result arrival order.
+  const rows=[...byRef.values()].sort((a,b)=>(a.click?.ts??a.result?.ts??0)-(b.click?.ts??b.result?.ts??0));
+  for(const r of rows){
+    const c=r.click,a=r.result,identity=c||a,k=scope(identity),prior=history.get(k);history.delete(k);
+    if(r.duplicate){ambiguous++;continue;}
+    if(!c||!a||c.control!==a.control||!Number.isFinite(c.ts)||!Number.isFinite(a.ts)||a.ts<c.ts||scope(c)!==scope(a)){unpaired++;continue;}
+    const before=c.before,after=a.after,changedMenus=[];
+    const valid=a.reason==='followup-sample'&&before&&after;
+    const comparable=valid&&before.mode===after.mode&&['full','mini'].includes(before.mode);
+    if(comparable){sampled++;
+      for(const menu of ['create','my-creations']){
+        const b=before.menus[menu],n=after.menus[menu];if(!b?.present||!n?.present)continue;
+        if(JSON.stringify([b.ariaExpanded,b.chevron,b.inlineItems,b.outsideItems])!==JSON.stringify([n.ariaExpanded,n.chevron,n.inlineItems,n.outsideItems]))changedMenus.push(menu);
+      }
+      if(c.control!=='sidebar'&&changedMenus.some(m=>m!==c.control))otherMenuChanged++;
+    }
+    // Retain only the explicitly observed state immediately before an observed collapse.
+    // Any subsequent tracked navigation action consumes or invalidates that reference.
+    if(valid&&c.control==='sidebar'&&before.mode==='full'&&after.mode==='mini')history.set(k,{ref:c.navigationRef,ts:a.ts,menus:states(before)});
+    let transition=null;
+    if(valid&&before.mode==='mini'&&after.mode==='full'&&c.control!=='sidebar'){
+      miniToFull++;
+      const final=states(after),observedPrior=prior&&prior.ts<=c.ts&&prior.ref+1===c.navigationRef?prior:null;
+      const previous=observedPrior?.menus?.[c.control]??null,current=final[c.control];
+      if(current===true)miniTargetOpened++;else if(current===false)miniTargetClosed++;
+      const relation=previous===null||current===null?'unknown':previous===current?'preserved':'toggled';
+      if(relation==='unknown')priorUnknown++;else if(relation==='preserved')priorPreserved++;else priorToggle++;
+      const other=c.control==='create'?'my-creations':'create';
+      const otherBefore=observedPrior?.menus?.[other]??null,otherAfter=final[other];
+      const otherRelation=otherBefore===null||otherAfter===null?'unknown':otherBefore===otherAfter?'preserved':'changed';
+      if(otherRelation==='changed')crossModeOtherChanged++;
+      transition={kind:'mini-to-full',priorCollapseRef:observedPrior?.ref??null,priorFullMenus:observedPrior?.menus??null,resultFullMenus:final,targetRelation:relation,otherMenu:other,otherRelation};
+    }
+    recent.push({ts:c.ts,pageId:c.pageId,tabId:c.tabId,navigationRef:c.navigationRef,control:c.control,label:c.label,before,after,reason:a.reason,elapsedMs:a.elapsedMs,syntheticSidebarClicks:a.syntheticSidebarClicks,syntheticTargetClicks:a.syntheticTargetClicks,comparable:!!comparable,changedMenus,transition});
+  }
+  return {clicks,results,unpaired,ambiguous,sampled,otherMenuChanged,miniToFull,miniTargetOpened,miniTargetClosed,priorToggle,priorPreserved,priorUnknown,crossModeOtherChanged,recent:recent.sort((a,b)=>b.ts-a.ts).slice(0,30),note:'Bounded DOM observations, not handler tracing. Width is declared CSS width; items are mounted (not proven visible). Mini state is unknown. A prior full state is linked only to the immediately preceding retained sidebar collapse in the same page/route; unseen changes remain possible. Closed target after mini activation is not proof of wrong-menu activation. Known synthetic control clicks are counted separately; their source is not proven.'};
+}
+
 function compactVersionProjection(e) {
+  if(e.type==='dom'&&['native-navigation-click','native-navigation-result'].includes(e.subtype))return nativeNavigationProjection(e);
   if (e.type==='performance' && ['layout-shift-capability','layout-shift-batch'].includes(e.subtype)) return {type:e.type,subtype:e.subtype,ts:e.ts,pageId:e.pageId,pageUrl:e.pageUrl||e.url,layoutEpoch:e.layoutEpoch,status:e.status,entries:e.entries,observedEntries:e.observedEntries,omittedEntries:e.omittedEntries,browserReportedDrops:e.browserReportedDrops};
   if(e.type==='research')return researchProjection(e);
   if (e.type === 'qol') return decorateCompactProjection(e, {
     type:e.type, subtype:e.subtype, ts:e.ts, sourceTs:e.sourceTs, receivedAt:e.receivedAt, pageId:e.pageId, tabId:e.tabId, pageUrl:e.pageUrl||e.url,
-    qolVersion:e.qolVersion, qolBuild:e.qolBuild, qolSessionId:e.qolSessionId, traceSessionId:e.traceSessionId, traceProtocol:e.traceProtocol,
+    qolVersion:e.qolVersion, qolBuild:e.qolBuild, qolSessionId:e.qolSessionId, traceSessionId:e.traceSessionId, qolTraceGroup:e.qolTraceGroup, traceProtocol:e.traceProtocol,
     traceSeq:e.traceSeq, traceSequenceGapBefore:e.traceSequenceGapBefore, traceBatchIndex:e.traceBatchIndex, traceBatchSize:e.traceBatchSize, transport:e.transport,
     feature:e.feature, module:e.module, category:e.category, operation:e.operation, operationId:e.operationId, parentOperationId:e.parentOperationId,
     workerSessionId:e.workerSessionId, requestId:e.requestId, requestFingerprint:e.requestFingerprint, requestedUrl:e.requestedUrl,
@@ -1407,6 +1488,8 @@ function compactVersionProjection(e) {
       created:e.payload.created, repaired:e.payload.repaired, reused:e.payload.reused,
       waiting:e.payload.waiting, examined:e.payload.examined,
       ...(e.feature==='lorebook-import'?compactLoreJobPayload(e):{}),
+      ...(SCI_DIAG.compactFeature(e)||{}),
+      ...(SCI_DIAG.compactLookupNetwork(e)||{}),
       ...(e.feature==='generation-quota'?{...(quotaGenerationMetadata(e.payload)||{}),...compactQuotaDiagnosticPayload(e)}:{}),
       ...(e.feature==='quick-dislike'?{elapsedMs:e.payload.elapsedMs,backgroundSeq:e.payload.backgroundSeq,backgroundTs:e.payload.backgroundTs}:{}),
       ...(e.feature==='research-export'?{...compactResearchRunPayload(e),operation:e.payload.operation}:{}),
@@ -2018,7 +2101,7 @@ function qolEventRichness(e) {
 }
 function qolDedupeIdentity(e) {
   const page=String(e.pageId||'');
-  const session=String(e.traceSessionId||e.qolSessionId||'');
+  const session=SCI_DIAG.traceGroup(e)||String(e.traceSessionId||e.qolSessionId||'');
   const subtype=String(e.subtype||'telemetry');
   const strong=[];
   const boundaryLike=/(?:^|[-_:])(?:operation-?|op-?)?(?:start|begin|started|enter|end|finish|finished|complete|completed|stop|stopped|exit)(?:$|[-_:])/.test(`-${subtype}-`);
@@ -2071,7 +2154,7 @@ function computeFinalQolSequenceGaps(events) {
   for (const e of events) {
     if (!hasQolTraceSeq(e)) continue;
     const seq=e.traceSeq;
-    const key=`${e.pageId||''}|${e.traceSessionId||e.qolSessionId||'session'}`;
+    const key=`${e.pageId||''}|${SCI_DIAG.traceGroup(e)||e.traceSessionId||e.qolSessionId||'session'}`;
     let set=streams.get(key);
     if (!set) { set=new Set(); streams.set(key,set); }
     set.add(seq);
@@ -2190,7 +2273,7 @@ function buildQolTraceDiagnostics(events) {
     if (e.subtype === 'trace-aggregate') {
       const total = Number(e.payload?.coalescedTotal);
       if (Number.isFinite(total) && total >= 0) {
-        const key = `${e.pageId || ''}|${e.traceSessionId || e.qolSessionId || 'session'}`;
+        const key = `${e.pageId || ''}|${SCI_DIAG.traceGroup(e)||e.traceSessionId || e.qolSessionId || 'session'}`;
         coalescedByStream.set(key, Math.max(coalescedByStream.get(key) || 0, total));
       }
     }
@@ -2483,6 +2566,8 @@ function buildQolTraceDiagnostics(events) {
     operations:{count:spans.length,totalMs:Math.round(operationTotalMs*10)/10,timingSummary,slow50:spans.filter(x=>(x.durationMs||0)>=50).length,slow200:spans.filter(x=>(x.durationMs||0)>=200).length,slow1000:spans.filter(x=>(x.durationMs||0)>=1000).length,top:topOps,attribution},
     scheduler,
     optionsDiagnostics:buildQolOptionsDiagnostics(q),
+    featureDiagnostics:SCI_DIAG.featureEvidence(q),
+    ratingLookup:SCI_DIAG.lookupEvidence(q),
     storage:{events:storageEvents.length,reads:storageReads,writes:storageWrites,totalMs:Math.round(storageTotalMs*10)/10,top:storageTop},
     network:{events:networkEvents.length,completed:networkEnds.length,errors:networkErrors,totalMs:Math.round(networkTotalMs*10)/10,top:networkTop},
     workers,
@@ -3589,7 +3674,7 @@ function isResearchExportEvent(e) {
 
 // Report-only telemetry. Do not interpret a missing worker or terminal marker as failure.
 function diagnosticNumber(v) { return typeof v==='number' && Number.isFinite(v) && v>=0 ? v : null; }
-const RESEARCH_BOUNDARY_PHASES = new Set(['speed-startup','speed-discovery-start','speed-discovery-reused','startup','discovery-start','discovery-complete','scan-terminal','retrieval-start','retrieval-loop-complete','worker-entry-drain-observed','archive-assembly-start','archive-assembly-complete','download-initiation','download-verification-start','download-verified','verified-checkpoints-start','verified-checkpoints-progress','verified-checkpoints-complete','local-export-complete','github-staging-start','github-staging-complete','terminal-completion']);
+const RESEARCH_BOUNDARY_PHASES = new Set(['speed-startup','speed-discovery-start','speed-discovery-reused','startup','discovery-start','discovery-complete','scan-terminal','retrieval-start','retrieval-loop-complete','worker-entry-drain-observed','archive-assembly-start','archive-assembly-complete','download-initiation','download-verification-start','download-verified','speed-part-verified','speed-part-recovered','verified-checkpoints-start','verified-checkpoints-progress','verified-checkpoints-complete','local-export-complete','github-staging-start','github-staging-complete','terminal-completion']);
 const RESEARCH_OUTCOMES = new Set(['completed','failed','cancelled','aborted','paused','success','stopped','interrupted']);
 function compactResearchRunPayload(e) {
   const p=e.payload||{}, out={};
@@ -3629,7 +3714,7 @@ function researchRunTiming(events,row){
 }
 // New QoL phase boundaries support messages-only exports even when no normal
 // operation-start/end marker is emitted. Work exclusively with bounded fields.
-function addStructuredResearchRuns(events,runs){
+function addStructuredResearchRuns(events,runs,criticalEvidence){
   const pages=new Map(),seen=new Set();
   for(const e of events){
     if(!e.pageId||e.type!=='qol'||e.feature!=='research-export'||!['phase-boundary','phase-outlier','visibility-transition'].includes(e.subtype))continue;
@@ -3637,11 +3722,11 @@ function addStructuredResearchRuns(events,runs){
     if(!ts)continue;
     if(e.subtype!=='phase-outlier'&&!p.phase)continue;
     const op=e.operation||e.payload?.operation||null;
-    const key=JSON.stringify([e.pageId,e.subtype,ts,e.traceSeq??null,op,p.phase,p.partNumber,p.verifiedParts,p.conversations,p.outcome,p.bytes]);
+    const key=JSON.stringify([e.pageId,SCI_DIAG.traceGroup(e),e.subtype,ts,e.traceSeq??null,op,p.phase,p.partNumber,p.verifiedParts,p.conversations,p.outcome,p.bytes]);
     if(seen.has(key))continue;seen.add(key);
-    const row={ts,subtype:e.subtype,operation:op,...p};
+    const row={ts,subtype:e.subtype,operation:op,session:SCI_DIAG.traceGroup(e),...p};
     const a=pages.get(e.pageId)||[];a.push(row);pages.set(e.pageId,a);
-    if(e.subtype==='phase-boundary'&&p.phase==='speed-startup')runs.push({pageId:e.pageId,startTs:ts,endTs:null,kind:'speed',mode:'messages-only-speed',outcome:'terminal-not-observed',startup:null,completion:null});
+    if(e.subtype==='phase-boundary'&&p.phase==='speed-startup')runs.push({pageId:e.pageId,startTs:ts,endTs:null,kind:'speed',mode:'messages-only-speed',outcome:'terminal-not-observed',startup:null,completion:null,_qolSession:row.session});
   }
   for(const a of pages.values())a.sort((a,b)=>a.ts-b.ts);
   runs.sort((a,b)=>a.startTs-b.startTs);
@@ -3651,10 +3736,21 @@ function addStructuredResearchRuns(events,runs){
   for(const a of grouped.values())for(let i=0;i<a.length;i++){
     const r=a[i],next=a[i+1]?.startTs??Infinity;
     if(r.kind!=='speed')continue;
-    const boundary=(pages.get(r.pageId)||[]).filter(e=>e.ts>=r.startTs&&e.ts<next&&e.subtype==='phase-boundary');
+    const boundary=(pages.get(r.pageId)||[]).filter(e=>e.ts>=r.startTs&&e.ts<next&&(!r._qolSession||r._qolSession===e.session)&&e.subtype==='phase-boundary');
     const terminals=boundary.filter(e=>e.phase==='terminal-completion');
-    if(terminals.length===1){const t=terminals[0];r.endTs=t.ts;r.outcome=t.outcome||'unknown';r.completion={verifiedParts:t.verifiedParts??null,reportedDurationMs:null,terminalEvidence:'qol-phase-boundary'};}
-    else if(terminals.length>1)r.terminalAmbiguous=true;
+    const matches=({e})=>e.pageId===r.pageId&&eventTs(e)>=r.startTs&&eventTs(e)<next&&(!r._qolSession||r._qolSession===SCI_DIAG.traceGroup(e));
+    r._criticalSpeedRows=criticalEvidence.rows.filter(matches);
+    const criticalTerminals=r._criticalSpeedRows.filter(x=>x.e.subtype==='speed-terminal-completion');
+    const c=criticalTerminals.length===1?criticalTerminals[0]:null,t=terminals.length===1?terminals[0]:null;
+    const conflict=criticalEvidence.conflictingRows.some(x=>matches(x)&&x.e.subtype==='speed-terminal-completion');
+    if(conflict||terminals.length>1||criticalTerminals.length>1||(c&&t&&((eventTs(c.e)>t.ts)||(c.p.outcome&&t.outcome&&c.p.outcome!==t.outcome)||(c.p.verifiedParts!=null&&t.verifiedParts!=null&&c.p.verifiedParts!==t.verifiedParts))))r.terminalAmbiguous=true;
+    else if(t||c?.p.outcome){
+      r.endTs=t?.ts??eventTs(c.e);r.outcome=t?.outcome||c?.p.outcome||'unknown';
+      r.completion={verifiedParts:t?.verifiedParts??c?.p.verifiedParts??null,reportedDurationMs:null,terminalEvidence:t&&c?'qol-phase-boundary-and-critical-event':t?'qol-phase-boundary':'qol-speed-terminal-event'};
+    }
+    // A matching receipt can arrive after the next attempt starts. Only its
+    // original source time, bounded by an observed start, may close an attempt.
+    r._criticalSpeedRows=r._criticalSpeedRows.filter(x=>eventTs(x.e)<=(r.endTs??Infinity));
   }
   for(const a of grouped.values())for(let i=0;i<a.length;i++){
     const r=a[i],next=a[i+1]?.startTs??Infinity;
@@ -3663,7 +3759,7 @@ function addStructuredResearchRuns(events,runs){
       // A terminal on an overlapping Speed scope is not uniquely attributable.
       if(r.kind==='speed'){r.endTs=null;r.completion=null;r.outcome='terminal-not-observed';}continue;}
     if(r.terminalAmbiguous){r.structured={association:'ambiguous-terminal-markers',note:'Multiple terminal markers; no completion inferred.'};continue;}
-    const within=(pages.get(r.pageId)||[]).filter(e=>e.ts>=r.startTs&&e.ts<next&&e.ts<=(r.endTs??Infinity));
+    const within=(pages.get(r.pageId)||[]).filter(e=>e.ts>=r.startTs&&e.ts<next&&(!r._qolSession||r._qolSession===e.session)&&e.ts<=(r.endTs??Infinity));
     const boundaries=within.filter(e=>e.subtype==='phase-boundary');
     if(!boundaries.length)continue;
     const first=phase=>boundaries.find(e=>e.phase===phase)||null;
@@ -3726,14 +3822,18 @@ function buildResearchRunDiagnostics(events) {
     else if(e.subtype==='startup-ready'){const candidates=[...active.entries()].filter(([k,v])=>JSON.parse(k)[0]===e.pageId&&!v.startup&&v.startTs<=ts);if(candidates.length!==1){unmatchedStartup++;continue;}candidates[0][1].startup={ts,...p};}
     else {const row=active.get(key);if(!row){unmatchedEnd++;continue;}row.endTs=ts;row.outcome=p.outcome||(['completed','failed','cancelled','aborted','paused','success'].includes(e.outcome)?e.outcome:'unknown');row.completion={durationMs:diagnosticNumber(e.durationMs),...p};active.delete(key);}
   }
-  addStructuredResearchRuns(events,runs);
+  const critical=SCI_DIAG.criticalSpeedEvidence(events,compactResearchRunPayload);
+  addStructuredResearchRuns(events,runs,critical);
   SCI_DIAG.enrichResearch(events,runs,compactResearchRunPayload);
+  const associated=new Set(runs.filter(r=>r.structured?.association==='unique-document-run-window').flatMap(r=>r._criticalSpeedRows||[]));
+  const criticalDelivery={...SCI_DIAG.criticalDelivery(critical.rows),duplicateCopies:critical.duplicates,conflictingIdentities:critical.conflictingIdentities,unassociatedMarkers:critical.rows.length-associated.size+critical.unscoped};
+  for(const r of runs){delete r._criticalSpeedRows;delete r._qolSession;}
   const outcomes={},byKind={normal:0,speed:0};for(const r of runs){outcomes[r.outcome]=(outcomes[r.outcome]||0)+1;byKind[r.kind]++;}
   for(const r of runs.slice(-20)){
     const overlaps=runs.some(o=>o!==r&&o.pageId===r.pageId&&o.startTs<=(r.endTs??Infinity)&&(o.endTs??Infinity)>=r.startTs);
     r.timing=overlaps?{note:'Overlapping runs on the same document; phase association unavailable.'}:researchRunTiming(events,r);
   }
-  return {runs:runs.length,byKind,outcomes,unmatchedStartup,unmatchedEnd,recent:runs.slice(-20),note:'QoL-reported wall times may overlap and include network/storage waits. A missing terminal marker is not proof of interruption or failure. Cache reuse counts require explicit telemetry or archive manifest evidence; faster discovery alone does not establish a cache hit.'};
+  return {runs:runs.length,byKind,outcomes,unmatchedStartup,unmatchedEnd,criticalDelivery,recent:runs.slice(-20),note:'QoL-reported wall times may overlap and include network/storage waits. A missing terminal marker is not proof of interruption or failure. Cache reuse counts require explicit telemetry or archive manifest evidence; faster discovery alone does not establish a cache hit.'};
 }
 function buildDislikeFailureDiagnostics(events) {
   const workers=[], posts=new Map(), failures=[], seen=new Set(), reasons={};
@@ -4245,6 +4345,7 @@ function buildSummary(events, captureBounds = null) {
     layoutShiftDiagnostics:buildLayoutShiftDiagnostics(events),
     longTaskAttribution,
     domSummary,
+    nativeNavigation:buildNativeNavigationDiagnostics(events),
     longTaskInteraction: focusLong,
     qolOverlappedLongTasks,
     domLongCorrelation,
@@ -4357,6 +4458,8 @@ function renderOverview() {
     const f=s.favoritesCoverage;
     extra.push(`<div><strong>Favorites search coverage:</strong> ${f.accountFavoriteCount!=null?`${f.accountFavoriteCount.toLocaleString()} latest observed saved IDs · `:''}${f.nativeRequestedIds.toLocaleString()} IDs in the largest observed native search${f.nativeIndexedFound!=null?` · ${f.nativeIndexedFound.toLocaleString()} indexed hits reported`:''}${f.notIncludedInNativeQuery!=null?` · ${f.notIncludedInNativeQuery.toLocaleString()} IDs not present in that native request`:''}${f.smallBatchSearchesObserved?` · ${f.smallBatchSearchesObserved} small-batch search(es) observed`:''}. <em>${esc(f.coverage)}</em></div>`);
   }
+  const criticalDelivery=s.researchExport?.runDiagnostics?.criticalDelivery;
+  if(criticalDelivery&&(criticalDelivery.markers||criticalDelivery.conflictingIdentities||criticalDelivery.unassociatedMarkers))extra.push(`<div><strong>Speed critical delivery:</strong> ${criticalDelivery.markers} retained marker(s) · ${criticalDelivery.receivedOver1sLater} received over 1s later (${criticalDelivery.timedMarkers} timed) · ${criticalDelivery.duplicateCopies} duplicate copies · ${criticalDelivery.conflictingIdentities} conflicting identities · ${criticalDelivery.unassociatedMarkers} unassociated. <em>${esc(criticalDelivery.note)}</em></div>`);
   if(s.researchExport?.runDiagnostics?.runs){const d=s.researchExport.runDiagnostics;extra.push(`<div><strong>Research Export runs:</strong> ${d.runs} observed · ${Object.entries(d.outcomes).map(([k,v])=>`${esc(k)} ×${v}`).join(' · ')}. ${d.recent.slice(-4).map(r=>`${esc(r.mode)}: discovery ${(r.structured?.discoveryReportedMs??r.startup?.phases?.discovery?.wallMs)!=null?((r.structured?.discoveryReportedMs??r.startup.phases.discovery.wallMs)/1000).toFixed(1)+'s':'not observed'}, ${esc(r.outcome)}`).join(' | ')}. <em>${esc(d.note)}</em></div>`);}
   if(s.researchExport?.runDiagnostics?.runs){const latest=s.researchExport.runDiagnostics.recent.filter(r=>r.kind==='speed'&&r.structured?.association==='unique-document-run-window').at(-1);if(latest){const d=latest.structured;extra.push(`<div><strong>Speed export (latest observed attempt):</strong> ${esc(latest.outcome)} · ${d.selectedConversations??'unknown'} discovered · ${d.reportedVerifiedConversations??'unknown'} reported checkpoint-verified conversations · ${d.reportedVerifiedParts??'unknown'} reported parts · ${d.uniquelyObservedVerifiedDownloads} uniquely observed download verifications${d.observedVerifiedDownloadBytes!=null?` · ${d.observedVerifiedDownloadBytes.toLocaleString()} reported verified bytes`:''}. <em>Partial part receipts are not terminal completion.</em></div>`);}}
   if(s.researchExport?.runDiagnostics?.runs){const d=s.researchExport.runDiagnostics.recent.filter(r=>r.structured?.speedDetails).at(-1)?.structured.speedDetails;if(d)extra.push(`<div><strong>Speed diagnostic detail:</strong> ${d.selectionReused===true?"reused selection":d.selectionReused===false?"new selection":"selection reuse unknown"} · ${d.expandedHistoryPageObservations} expanded page observation(s) · ${d.stagedConversations??"unknown"} staged · ${d.verifiedPartsThisAttempt??"unknown"} verified parts this attempt · phase timing scopes ${Object.values(d.scopedMetrics).filter(x=>x.available).length}/4 · cleanup ${d.cleanup?"observed":"not observed"}. <em>Scoped and aggregate times overlap; cleanup does not prove RAM reclamation.</em></div>`);}
@@ -4482,6 +4585,19 @@ function renderOverview() {
         if(rows.length)extra.push(`<div><strong>${label} (slowest):</strong> ${rows.slice(0,3).map(fmt).join(' | ')}.</div>`);
       }
     }
+    if (t.featureDiagnostics?.observed) {
+      const d=t.featureDiagnostics;
+      extra.push(`<div><strong>QoL feature evidence:</strong> ${d.observed} retained marker(s) · ${d.features.map(f=>`${esc(f.feature)}: ${f.observed}${f.markersWithoutMetrics?` (${f.markersWithoutMetrics} without metrics)`:''}`).join(' | ')}. <em>${esc(d.note)}</em></div>`);
+      for(const f of d.features) {
+        const latest=f.recent.at(-1);if(!latest)continue;
+        const details=Object.entries(latest).filter(([k])=>!['ts','diagnosticEvent','source','backgroundTs'].includes(k)).map(([k,v])=>`${esc(k)}=${esc(String(v))}`).join(' · ');
+        extra.push(`<div><strong>${esc(f.feature)} — latest retained marker:</strong> ${esc(latest.diagnosticEvent)}${details?` · ${details}`:' · no detail metrics retained'}.</div>`);
+      }
+    }
+    if(t.ratingLookup&&(t.ratingLookup.detailed||t.ratingLookup.aggregated||t.ratingLookup.ratingSummaries)){
+      const l=t.ratingLookup;
+      extra.push(`<div><strong>QoL message-count/rating lookup:</strong> ${l.detailed} detailed completion(s) · ${l.aggregated} aggregated request observation(s) · ${l.failed} observed failures · mean ${l.meanMs===null?'unknown':Math.round(l.meanMs)+' ms'} · rating availability ${l.ratingSummaries?'see explicit summary':'unknown (no summary)'}. <em>${esc(l.note)}</em></div>`);
+    }
     if (t.network?.events) extra.push(`<div><strong>QoL network trace:</strong> ${t.network.completed} completed request(s) · ${t.network.errors} error(s) · ${(t.network.totalMs/1000).toFixed(2)}s measured request time${t.network.top?.[0]?` · top ${esc(t.network.top[0].feature)} ${esc(t.network.top[0].endpoint)}`:''}.</div>`);
     if (t.workers?.events) extra.push(`<div><strong>QoL workers:</strong> ${t.workers.events} trace event(s) · starts ${t.workers.starts} · ready ${t.workers.ready} · jobs ${t.workers.jobs} · throttled ${t.workers.throttled} · restarts ${t.workers.restarts} · closed ${t.workers.closed}.</div>`);
     if (lc.supported && lc.operationSpansAvailable > 0) extra.push(`<div><strong>Long Task ↔ explicit QoL span correlation:</strong> ${lc.longTasksOverlappingQol}/${lc.longTasksChecked} timestamped Long Task(s) overlapped QoL operation span(s), with ${(lc.totalOverlapMs/1000).toFixed(2)}s aggregate interval overlap${lc.topFeatures?.[0]?` · most overlap ${esc(lc.topFeatures[0].feature)} ${(lc.topFeatures[0].overlapMs/1000).toFixed(2)}s`:''}. <em>Overlap is correlation, not automatic proof of causation.</em></div>`);
@@ -4497,6 +4613,7 @@ function renderOverview() {
   if ((vd.inspectorVersions || []).length > 1) extra.push(`<div><strong>Inspector runtimes in loaded sample:</strong> ${vd.inspectorVersions.map(x => `${esc(x.version)} (${x.pageStarts} page start${x.pageStarts===1?'':'s'})`).join(' → ')}. <em>Already-open tabs can keep an older content script until reload/navigation.</em></div>`);
   const ac = s.attributionCounts;
   if (Object.values(ac).some(Boolean)) extra.push(`<div><strong>Attribution:</strong> confirmed QoL ${ac.qolConfirmed}, likely QoL ${ac.qolLikely}, native SpicyChat ${ac.spicychatNative}, third-party ${ac.thirdParty}, other extension ${ac.otherExtension}, unknown/mixed ${ac.unknownMixed}.</div>`);
+  if(s.nativeNavigation?.clicks||s.nativeNavigation?.results){const n=s.nativeNavigation;extra.push(`<div><strong>Native navigation:</strong> ${n.clicks} click(s) · ${n.results} follow-up(s) · ${n.sampled} comparable same-mode sample(s) · ${n.otherMenuChanged} same-mode other-menu change candidate(s) · ${n.miniToFull} mini→full menu activation(s), target open ${n.miniTargetOpened}, closed ${n.miniTargetClosed} · linked prior target toggled ${n.priorToggle}, preserved ${n.priorPreserved}, unknown ${n.priorUnknown} · linked other menu changed ${n.crossModeOtherChanged} · ${n.unpaired} unpaired / ${n.ambiguous} ambiguous correlation(s). <em>${esc(n.note)}</em></div>`);for(const r of n.recent.slice(0,5))extra.push(`<div>${esc(r.control)} · ${esc(r.before?.mode||'unknown')} → ${esc(r.after?.mode||'unknown')} · ${esc(r.reason)}${r.changedMenus.length?' · changed: '+esc(r.changedMenus.join(', ')):''}${r.transition?' · prior collapse '+esc(String(r.transition.priorCollapseRef??'unknown'))+' · target '+esc(r.transition.targetRelation)+' · other '+esc(r.transition.otherRelation):''}</div>`);}
   if (s.domSummary.batches) extra.push(`<div><strong>DOM churn:</strong> ${s.domSummary.totalMutations.toLocaleString()} mutations · ${s.domSummary.qolOwned.toLocaleString()} QoL-owned · ${s.domSummary.qolRelated.toLocaleString()} direct/owned ds-related · ${s.domSummary.noOp.toLocaleString()} no-op${s.domSummary.topPatterns[0] ? ` · top: ${esc(s.domSummary.topPatterns[0].pattern)} ×${s.domSummary.topPatterns[0].count}` : ''}.</div>`);
   if (s.captureHealth?.pressureSnapshots) extra.push(`<div><strong>Page pressure:</strong> ${s.captureHealth.pressureSnapshots} snapshot(s) · max ${s.captureHealth.maxDomElements.toLocaleString()} DOM element(s)${s.captureHealth.maxMountedMessages ? ` · max ${s.captureHealth.maxMountedMessages} mounted message(s)` : ''}${s.captureHealth.maxJsHeapUsedBytes ? ` · max JS heap ${formatBytes(s.captureHealth.maxJsHeapUsedBytes)}` : ''}${s.captureHealth.maxResourceEntries ? ` · max ${s.captureHealth.maxResourceEntries} Resource Timing entries` : ''}${s.captureHealth.resourceTimingBufferFullEvents ? ` · buffer-full events ${s.captureHealth.resourceTimingBufferFullEvents} · clear attempts ${s.captureHealth.resourceTimingBufferClearAttempts||0} / ${s.captureHealth.resourceTimingBufferClears||0} succeeded${s.captureHealth.resourceTimingBufferClearFailures ? ` / ${s.captureHealth.resourceTimingBufferClearFailures} failed` : ''}` : ''}${s.captureHealth.observerFastModeCallbacks ? ` · fast observer ${s.captureHealth.observerFastModeCallbacks} callback(s) / ${s.captureHealth.observerFastModeMutations.toLocaleString()} mutation(s)` : ''}.</div>`);
   if (s.captureHealth && (s.captureHealth.pageFreezes || s.captureHealth.pageResumes || s.captureHealth.discardedPageStarts)) extra.push(`<div><strong>Browser page lifecycle (not Long Tasks):</strong> freeze ${s.captureHealth.pageFreezes} · resume ${s.captureHealth.pageResumes} · discarded/reloaded starts ${s.captureHealth.discardedPageStarts} · pagehide ${s.captureHealth.pageHides} · pageshow ${s.captureHealth.pageShows}. <em>Page freeze is a browser lifecycle signal, not a measured multi-second main-thread stall.</em></div>`);

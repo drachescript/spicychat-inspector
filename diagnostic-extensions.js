@@ -5,7 +5,7 @@ const SCI_DIAG = (() => {
   const metricNames = new Set(('nativePacingRequested nativePacingActual nativePacingInterrupted speedBridgeRoundTrip speedBridgeTimingReceived speedBridgeTimingUnavailable speedNativeFetchBody speedNativeDecode speedBridgeHandler speedBridgeNonFetchWall speedResponseSerialize speedResponseParse speedNativeRequests speedAccountRequests speedListAttempts speedListAccepted speedHistoryAttempts speedHistoryAccepted speedHistoryRetries discoveryRetries discoveryGlobalRequests discoveryPerBotRequests discovery serialization compression encoding crc32 zipAssembly cancelDispatchSync downloadDispatchSync downloadVerificationWait checkpointDispatchSync checkpointRead checkpointWrite selectionCheckpointRead worker-serialization worker-encoding worker-compression worker-crc32 worker-zipAssembly').split(' '));
   const scopes = ['startup','discovery','retrieval','archive'];
   const supportedMetrics=[...metricNames,...scopes.flatMap(s=>[...metricNames].map(k=>s+'.'+k))];
-  const speedEvents = new Set(['speed-run-configuration','speed-resume','speed-discovery-complete','speed-history-expanded-page','speed-history-failure','speed-discovery-request-failure','speed-cancel-requested','speed-resource-cleanup','speed-terminal-completion']);
+  const speedEvents = new Set(['speed-run-configuration','speed-resume','speed-discovery-complete','speed-history-expanded-page','speed-history-failure','speed-discovery-request-failure','speed-cancel-requested','speed-part-verified','speed-resource-cleanup','speed-terminal-completion']);
   const snapshot = p => {
     const out = {};
     if (!p || typeof p !== 'object') return out;
@@ -20,7 +20,7 @@ const SCI_DIAG = (() => {
       const row={}; for (const f of ['wallMs','count','calls','maxWallMs']) if (number(v[f])!==null) row[f]=v[f];
       if (Object.keys(row).length) out.phases[k]=row;
     }
-    for (const k of ['partsVerifiedThisAttempt','verifiedConversations','verifiedParts','stagedConversations','cacheHits','cacheMisses','pageIndex','retryCount','responseStatus','requestedPageLimit','observedRows','conversationIndex','totalConversations','temporaryEntryReferencesDiscarded','projectedTemporaryBytesDiscarded','liveHistoriesCheckpointed','reusedHistoriesProcessed','cancelToCleanupMs']) if (number(p[k])!==null) out[k]=p[k];
+    for (const k of ['partsVerifiedThisAttempt','verifiedConversations','verifiedParts','stagedConversations','cacheHits','cacheMisses','pageIndex','retryCount','responseStatus','requestedPageLimit','observedRows','conversationIndex','totalConversations','temporaryEntryReferencesDiscarded','projectedTemporaryBytesDiscarded','liveHistoriesCheckpointed','reusedHistoriesProcessed','cancelToCleanupMs','compressedBytes']) if (number(p[k])!==null) out[k]=p[k];
     for (const k of ['fresh','resumed','selectionReused','pendingDownloadReceipt','willRetry']) if (typeof p[k]==='boolean') out[k]=p[k];
     if(p.retainedHistoryCountScope==='processed-prefix-only') out.retainedHistoryCountScope=p.retainedHistoryCountScope;
     if(['messages-array','top-level-array','nested-messages-array','unknown','invalid-json','null','non-object','messages-missing','messages-null','messages-not-array'].includes(p.observedStructure))out.observedStructure=p.observedStructure;
@@ -28,6 +28,35 @@ const SCI_DIAG = (() => {
     Object.assign(out,snapshot(p));
     for(const k of ['before','after'])if(p[k]&&typeof p[k]==='object')out[k]=snapshot(p[k]);
     return out;
+  }
+  const criticalSpeedEvents=new Set(['speed-part-verified','speed-resource-cleanup','speed-terminal-completion']);
+  function isCriticalSpeed(e){return e?.type==='qol'&&e.feature==='research-export'&&criticalSpeedEvents.has(e.subtype);}
+  // The producer assigns sequence on delivery, not occurrence. Original event
+  // time determines attempt association; sequence is only a delivery identity.
+  function traceGroup(e){
+    if(Number.isSafeInteger(e?.qolTraceGroup)&&e.qolTraceGroup>0)return 'local:'+e.qolTraceGroup;
+    const s=e?.traceSessionId||e?.qolSessionId;
+    return typeof s==='string'&&s&&!/^\[REDACTED\]/i.test(s)?'legacy:'+s:null;
+  }
+  function criticalSpeedEvidence(events,compact){
+    const unique=new Map(),conflicts=new Set(),legacy=[],conflictingRows=[];let duplicates=0,unscoped=0;
+    for(const e of events){if(!isCriticalSpeed(e))continue;
+      const session=traceGroup(e);
+      const row={e,p:compact(e)};
+      if(!e.pageId||!ts(e)){unscoped++;continue;}
+      if(!session||!Number.isSafeInteger(e.traceSeq)||e.traceSeq<0){legacy.push(row);continue;}
+      const key=JSON.stringify([e.pageId,session,e.traceSeq]);
+      const fingerprint=JSON.stringify([e.subtype,ts(e),row.p]);
+      const prev=unique.get(key);
+      if(prev){if(prev.fingerprint===fingerprint){duplicates++;}else{if(!conflicts.has(key))conflictingRows.push(prev);conflicts.add(key);conflictingRows.push(row);}continue;}
+      unique.set(key,{...row,fingerprint});
+    }
+    const rows=[...unique].filter(([k])=>!conflicts.has(k)).map(([,v])=>v).concat(legacy);
+    return {rows,conflictingRows,duplicates,conflictingIdentities:conflicts.size,unscoped};
+  }
+  function criticalDelivery(rows){
+    const delays=rows.map(({e})=>number(e.receivedAt)!==null&&number(e.sourceTs)!==null&&e.sourceTs===ts(e)&&e.receivedAt>=e.sourceTs?e.receivedAt-e.sourceTs:null).filter(v=>v!==null);
+    return {markers:rows.length,timedMarkers:delays.length,receivedOver1sLater:delays.filter(v=>v>1000).length,maxReceiptDelayMs:delays.length?delays.reduce((max,v)=>Math.max(max,v),0):null,note:'Receipt delay includes transport and scheduling; does not establish backlog replay. Older recordings without a local trace group cannot establish exact stream identity.'};
   }
   function metricsByScope(phases) {
     const result={};
@@ -74,11 +103,13 @@ const SCI_DIAG = (() => {
       if(r.kind!=='speed'||r.structured?.association!=='unique-document-run-window')continue;
       const next=runs.find(x=>x.pageId===r.pageId&&x.startTs>r.startTs)?.startTs??Infinity;
       const local=byPage.get(r.pageId)||[],seen=new Set(),rows=[];
-      for(const e of local){if(e.type!=='qol'||e.feature!=='research-export'||e.pageId!==r.pageId||!speedEvents.has(e.subtype)||ts(e)<r.startTs||ts(e)>=next||ts(e)>(r.endTs??Infinity))continue;
+      for(const e of local){if(isCriticalSpeed(e))continue;if(r._qolSession&&traceGroup(e)!==r._qolSession)continue;if(e.type!=='qol'||e.feature!=='research-export'||e.pageId!==r.pageId||!speedEvents.has(e.subtype)||ts(e)<r.startTs||ts(e)>=next||ts(e)>(r.endTs??Infinity))continue;
         const p=compact(e),key=JSON.stringify([e.subtype,ts(e),e.traceSeq??null,p]);if(seen.has(key))continue;seen.add(key);rows.push({ts:ts(e),subtype:e.subtype,...p});}
+      const critical=r._criticalSpeedRows||[];
+      for(const {e,p} of critical)rows.push({ts:ts(e),subtype:e.subtype,...p});
       rows.sort((a,b)=>a.ts-b.ts);const one=k=>{const a=rows.filter(x=>x.subtype===k);return a.length===1?a[0]:null;};
       const terminal=one('speed-terminal-completion'),config=one('speed-run-configuration'),discovery=one('speed-discovery-complete'),cleanup=one('speed-resource-cleanup'),cancel=rows.filter(x=>x.subtype==='speed-cancel-requested');
-      const terminalAccepted=!!terminal&&(!r.completion||r.outcome===terminal.outcome);
+      const terminalAccepted=!!terminal&&!r.terminalAmbiguous&&(!r.completion||r.outcome===terminal.outcome);
       const p=terminalAccepted?terminal:null, phases=p?.phases||r.completion?.phases||{};
       if(p){r.structured.nativePacingRequestedMs=number(phases.nativePacingRequested?.wallMs);r.structured.nativePacingActualMs=number(phases.nativePacingActual?.wallMs);}
       if(p&&!r.completion&&p.outcome){r.endTs=p.ts;r.outcome=p.outcome;r.completion={terminalEvidence:'qol-speed-terminal-event',verifiedParts:p.verifiedParts??null};}
@@ -88,7 +119,12 @@ const SCI_DIAG = (() => {
       const interval={startup:intervalEvidence(local,r.pageId,r.startTs,dStart,jobs.jobs),discovery:intervalEvidence(local,r.pageId,dStart,dEnd,jobs.jobs),retrieval:intervalEvidence(local,r.pageId,retStart,retEnd??r.endTs,jobs.jobs)};
       // Archive work may occur inside retrieval; use each explicitly paired assembly interval, not summed wall time.
       const archive=(r.structured.parts||[]).filter(x=>x.assemblyStartTs!==null&&x.assemblyCompleteTs!==null).slice(-20).map(x=>intervalEvidence(local,r.pageId,x.assemblyStartTs,x.assemblyCompleteTs,jobs.jobs)).filter(Boolean);
-      r.structured.speedDetails={terminalMarker:terminalAccepted?'matched':terminal?'conflicting':'not-uniquely-observed',configuration:config,selectionReused:discovery?.selectionReused??cleanup?.selectionReused??null,cacheHits:discovery?.cacheHits??null,cacheMisses:discovery?.cacheMisses??null,verifiedPartsThisAttempt:p?.partsVerifiedThisAttempt??null,cumulativeVerifiedParts:p?.verifiedParts??null,cumulativeVerifiedConversations:p?.verifiedConversations??null,stagedConversations:p?.stagedConversations??null,expandedHistoryPageObservations:expanded.length,expandedHistoryRecent:expanded.slice(-20),historyFailureObservations:rows.filter(x=>x.subtype==='speed-history-failure').length,discoveryFailureObservations:rows.filter(x=>x.subtype==='speed-discovery-request-failure').length,aggregateMetrics: Object.fromEntries(Object.entries(phases).filter(([k])=>!k.includes('.'))),scopedMetrics:metricsByScope(phases),cancelRequests:cancel.length,lastCancelRequest:cancel.at(-1)??null,cleanup,phaseIntervals:interval,archiveAssemblyIntervals:archive.slice(-20),unresolvedBackgroundIntervals:jobs.unresolved,note:'Resource-summary first/last times are observation times, not request-start timestamps. Counts are retained observations, not exhaustive inventories. Scoped and legacy metrics overlap; do not add them. Fetch/body-read includes browser scheduling. Background job overlap is temporal within this recording, not causality or cross-profile coverage. Cleanup is not GC, native quiescence or reclaimed RAM; histories cover the processed prefix. Archive intervals may overlap retrieval.'};
+      // A Speed commit marker is separate from download verification. Never
+      // count the equivalent phase-boundary or cumulative counter as another part.
+      const commits=rows.filter(x=>x.subtype==='speed-part-verified'),partGroups=new Map();
+      for(const c of commits){if(!Number.isSafeInteger(c.partNumber)||c.partNumber<1)continue;const a=partGroups.get(c.partNumber)||[];a.push(c);partGroups.set(c.partNumber,a);}
+      const committedParts=[...partGroups.values()].filter(a=>a.length===1).map(a=>a[0]);
+      r.structured.speedDetails={criticalDelivery:criticalDelivery(critical),partCommitMarkers:commits.length,uniquelyObservedPartCommits:committedParts.length,ambiguousCommitParts:[...partGroups.values()].filter(a=>a.length>1).length,partCommits:committedParts.slice(-100),terminalMarker:terminalAccepted?'matched':terminal?'conflicting':'not-uniquely-observed',configuration:config,selectionReused:discovery?.selectionReused??cleanup?.selectionReused??null,cacheHits:discovery?.cacheHits??null,cacheMisses:discovery?.cacheMisses??null,verifiedPartsThisAttempt:p?.partsVerifiedThisAttempt??null,cumulativeVerifiedParts:p?.verifiedParts??null,cumulativeVerifiedConversations:p?.verifiedConversations??null,stagedConversations:p?.stagedConversations??null,expandedHistoryPageObservations:expanded.length,expandedHistoryRecent:expanded.slice(-20),historyFailureObservations:rows.filter(x=>x.subtype==='speed-history-failure').length,discoveryFailureObservations:rows.filter(x=>x.subtype==='speed-discovery-request-failure').length,aggregateMetrics: Object.fromEntries(Object.entries(phases).filter(([k])=>!k.includes('.'))),scopedMetrics:metricsByScope(phases),cancelRequests:cancel.length,lastCancelRequest:cancel.at(-1)??null,cleanup,phaseIntervals:interval,archiveAssemblyIntervals:archive.slice(-20),unresolvedBackgroundIntervals:jobs.unresolved,note:'Resource-summary first/last times are observation times, not request-start timestamps. Counts are retained observations, not exhaustive inventories. Scoped and legacy metrics overlap; do not add them. Fetch/body-read includes browser scheduling. Background job overlap is temporal within this recording, not causality or cross-profile coverage. Cleanup is not GC, native quiescence or reclaimed RAM; histories cover the processed prefix. Archive intervals may overlap retrieval.'};
     }
   }
   // Same-tab observational histories, never an account-wide quota or reset estimate.
@@ -151,5 +187,69 @@ const SCI_DIAG = (() => {
       return {kind,startTs:start,endTs:end,endEvidence,wallMs:end-start,documentsObserved:pageIds.size,longTasks,longTaskOverlapMs,observerBatches,observerCallbackMs,selfThrottleMarkers,documentPressure:[...pressure.values()].slice(-20)};});
     return {structuredMarkerDuplicates:duplicateMarkers,unscopedMarkers,restrictionMarkers:holds.length,recentHolds:holds.sort((a,b)=>a.limitTs-b.limitTs).slice(-50),workloadWindows:windows,note:'Observed Driver markers only. Deadline delay is unknown without an explicit deadline; deferred reasons are reported, not inferred. Windows are not measured continuous workload or idle time. Sampled JS heaps are per document, not process/system memory. No new actions or quota retries.'};
   }
-  return {compactResearch,enrichResearch,quotaHistory,generationLifecycle,counterRecovery};
+  // Bounded report-only evidence from explicit feature markers. Do not infer
+  // the cause of requests, skipped tabs or absent attachments from silence.
+  const featureSchemas = {
+    'pc-protection': {events:['evaluate','discard-success','discard-failed'],counts:'loadedNormal discardedNormal loadedWorkers awakeLimit effectiveAwakeLimit wakeGraceTabs candidateCount needed remainingNeeded protected failed',durations:'lastUsedAgoMs',flags:'severeOverflow',labels:{errorClass:['discard-error','unknown']}},
+    'lorebook-import': {events:['start','resume','baseline','commit','finish','stop','import-summary'],counts:'completed total retries resumes verified verifiedCount created skipped updated validationFailures mergeConflicts nativeFailures unknown',durations:'durationMs',flags:'failureCountsPartial',labels:{phase:['preparing','running','interrupted','cancelled','completed','paused'],outcome:['completed','complete','cancelled','interrupted','failed','partial','paused','not-started','validation-failed','error','unknown'],countScope:['checkpoint-total','native-ui-batch']}},
+    'chat-list': {events:['chat-fill-page','chat-fill-terminal'],counts:'visibleBefore visibleAfter loadedBefore loadedAfter pages attemptedPages completedPages target',durations:'durationMs',flags:'',labels:{trigger:['automatic','manual','unknown'],outcome:['page-loaded','timeout','click-declined','target-reached','stopped','paused','budget-reached','assigned-loaded','no-pager','scope-changed','completed','no-progress','click-failed','trigger-changed','reset','filter-changed','bulk-selection','empty-folder','folder-loaded','interrupted','page-budget','pager-unavailable','page-hidden','unknown']}},
+    'tab-cleanup': {events:['scan-summary'],counts:'checked monitored eligible cleaned discarded closed protected failed recent alreadyDiscarded pinnedSkipped conversationProtectedSkipped workProtectedSkipped preferencesUnavailableSkipped',durations:'durationMs',flags:'preferencesAvailable',labels:{outcome:['completed','partial','failed','disabled','inventory-unavailable','unknown']}},
+    'duplicate-tabs': {events:['scan-summary'],counts:'checked groups duplicates closed protected failed focusedExisting pinnedSkipped conversationProtectedSkipped workProtectedSkipped preferencesUnavailableSkipped',durations:'durationMs',flags:'preferencesAvailable',labels:{outcome:['completed','partial','failed','disabled','inventory-unavailable','unknown']}},
+    'persona-backup': {events:['attachment-readiness'],counts:'samples',durations:'stableForMs durationMs',flags:'',labels:{attachmentKind:['lorebook','rulebook'],attachmentStatus:['attached','none','unavailable','unknown'],readiness:['settled-observation','list-conflict-unresolved','settling-timeout','unknown']}},
+    'exact-message-counts': {events:['rating-lookup-summary'],counts:'requested matched validScores zeroScores missingScores invalidScores unmatched failedSearches unknownSearches responseBytes',durations:'durationMs',flags:'',labels:{outcome:['completed','partial','failed','unknown']}},
+    'creation-audit': {events:['attachment-summary'],counts:'attached confirmedNone unknown checked total',durations:'durationMs',flags:'',labels:{attachmentKind:['lorebook','rulebook'],outcome:['completed','partial','failed','unknown']}}
+  };
+  function compactFeature(e) {
+    if(e?.type!=='qol'||e.subtype==='trace-aggregate'||!Object.hasOwn(featureSchemas,e.feature))return null;
+    const schema=featureSchemas[e.feature],p=e.payload&&typeof e.payload==='object'?e.payload:{};
+    // QoL v2 background forwarding flattens safe metadata; its normalized
+    // subtype can be the action or the feature name. Preserve both forms.
+    const action=schema.events.includes(e.subtype)?e.subtype:
+      ['feature-event',e.feature].includes(e.subtype)?[p.diagnosticEvent,p.event,p.action].find(x=>schema.events.includes(x)):null;
+    if(!action)return null;
+    const out={diagnosticEvent:action};
+    if(p.source==='background')out.source='background';
+    if(number(p.backgroundTs)!==null&&Number.isSafeInteger(p.backgroundTs))out.backgroundTs=p.backgroundTs;
+    for(const k of schema.counts.split(' ').filter(Boolean))if(Number.isSafeInteger(p[k])&&p[k]>=0&&p[k]<=100000000)out[k]=p[k];
+    for(const k of schema.durations.split(' ').filter(Boolean)){const v=p[k]??(k==='durationMs'?e.durationMs:null);if(number(v)!==null&&v<=864000000)out[k]=v;}
+    for(const k of schema.flags.split(' ').filter(Boolean))if(typeof p[k]==='boolean')out[k]=p[k];
+    for(const [k,values] of Object.entries(schema.labels)){const v=p[k]??(k==='outcome'?e.outcome:null);if(values.includes(v))out[k]=v;}
+    return out;
+  }
+  function featureEvidence(events) {
+    const groups=new Map();let observed=0;
+    for(const e of events){const p=compactFeature(e);if(!p)continue;observed++;
+      const g=groups.get(e.feature)||{feature:e.feature,observed:0,markersWithoutMetrics:0,byEvent:{},recent:[]};
+      g.observed++;g.byEvent[p.diagnosticEvent]=(g.byEvent[p.diagnosticEvent]||0)+1;
+      if(!Object.keys(p).some(k=>!['diagnosticEvent','source','backgroundTs'].includes(k)))g.markersWithoutMetrics++;
+      g.recent.push({ts:ts(e),...p});g.recent.sort((a,b)=>a.ts-b.ts);if(g.recent.length>20)g.recent.shift();groups.set(e.feature,g);
+    }
+    return {observed,features:[...groups.values()],note:'Explicit retained QoL markers only; absent fields are unknown, not zero. Counts of markers are not counts of unique jobs, tabs or requests. Snapshot totals are not additive. Background markers are not attributed to the forwarding page. No inference of automatic pagination, protection reason, attachment absence or native failure from missing telemetry.'};
+  }
+  function compactLookupNetwork(e){
+    if(e?.type!=='qol'||e.feature!=='exact-message-counts'||!['network-summary','network-end','network-start'].includes(e.subtype))return null;
+    const p=e.payload||{},out={};
+    if(p.source==='background')out.source='background';
+    for(const k of ['backgroundSeq','backgroundTs','count','botCount','totalWallMs','maxWallMs','durationMs','status'])if(number(p[k])!==null)out[k]=p[k];
+    if(typeof p.ok==='boolean')out.ok=p.ok;
+    if(['success','completed','failed','http','timeout','network-error'].includes(p.outcome))out.outcome=p.outcome;
+    return out;
+  }
+  function lookupEvidence(events){
+    let detailed=0,aggregated=0,failed=0,unknown=0,timedRequests=0,totalMs=0,maxMs=null,aggregateMarkers=0;
+    for(const e of events){const p=compactLookupNetwork(e);if(!p||p.source!=='background')continue;
+      if(e.subtype==='network-summary'){
+        if(!Number.isSafeInteger(p.count)||p.count<1||p.outcome!=='completed')continue;
+        aggregateMarkers++;aggregated+=p.count;
+        if(number(p.totalWallMs)!==null){timedRequests+=p.count;totalMs+=p.totalWallMs;}
+        if(number(p.maxWallMs)!==null)maxMs=Math.max(maxMs??0,p.maxWallMs);
+      }else if(e.subtype==='network-end'){
+        detailed++;if(p.ok===false)failed++;else if(p.ok!==true)unknown++;
+        const d=number(p.durationMs)??number(e.durationMs);if(d!==null){timedRequests++;totalMs+=d;maxMs=Math.max(maxMs??0,d);}
+      }
+    }
+    const summaries=featureEvidence(events.filter(e=>e.feature==='exact-message-counts')).features.find(f=>f.feature==='exact-message-counts');
+    return {detailed,aggregated,aggregateMarkers,failed,unknown,timedRequests,totalMs:timedRequests?totalMs:null,meanMs:timedRequests?totalMs/timedRequests:null,maxMs,ratingSummaries:summaries?.observed??0,latestRatingSummary:summaries?.recent.at(-1)??null,note:'Retained QoL background lookup observations, not unique global requests. HTTP success does not establish a usable rating. No rating values, bot IDs or response bodies collected. Missing summaries mean rating availability and response size are unknown.'};
+  }
+  return {compactResearch,enrichResearch,quotaHistory,generationLifecycle,counterRecovery,compactFeature,featureEvidence,isCriticalSpeed,criticalSpeedEvidence,criticalDelivery,compactLookupNetwork,lookupEvidence,traceGroup};
 })();

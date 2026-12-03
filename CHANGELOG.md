@@ -1,3 +1,16 @@
+## 0.1.22
+- Aligned chat-fill, tab inventory and Lorebook import outcome/count-scope allowlists with QoL v0.3.12.
+- Observe native navigation at window capture before the QoL workaround can stop propagation; keep its known synthetic control clicks separate from trusted activation and allow a bounded final sample, without attributing script origin or recording generic targets.
+- Reconciled Speed critical terminal delivery using original event time and observed attempt boundaries before overlap checks; retained receipt-delay evidence, bounded exact sequence deduplication, and explicit ambiguous/unassociated markers. Critical Speed boundaries bypass routine mobile trace sampling and do not enter live operation correlation.
+- Preserved Speed verified-part commit evidence (separate from download verification and cumulative checkpoint counts) and compressed byte counts in compact recordings.
+- Added explicit QoL background message-count/rating lookup timing summaries and optional aggregate rating availability evidence; unknown remains distinct from zero and no individual rating values or bot identities are collected.
+- Distinguished mini-to-full menu activation from same-mode changes; correlate a preceding observed sidebar collapse to compare previous and resulting full-menu states without treating absent mini items as closed or a restored menu as wrongly activated.
+- Added narrowly scoped trusted native sidebar/menu click and bounded follow-up observations for Create, My Creations and the desktop sidebar toggle, including mode, declared width, chevron, ARIA state and known mounted submenu identities. Compact recordings retain correlations; missing mini-dropdown evidence stays unknown. No generic click logging or extra polling.
+- Preserved bounded PC Protection evaluation/discard and Lorebook import checkpoint details in compact recordings.
+- Added feature evidence summaries for explicit QoL chat-list pagination, tab cleanup/duplicate guard, persona attachment readiness, Creation Audit and Lorebook import outcomes when supported markers are available.
+- Kept missing telemetry distinct from measured zero; snapshot counts are not summed, background events are not assigned to forwarding pages, and no automatic-action attribution is inferred from network activity alone.
+- No new polling, permissions, browser actions or shared testing runtime.
+
 ## 0.1.21
 - Added QoL v0.3.11 Research Export phase-scoped timing, native request counts, bridge timing availability, separate aggregate metrics and Speed terminal diagnostics.
 - Added Speed selection reuse, expanded history page observations, attempt versus cumulative verification counts, cancellation and resource cleanup evidence.

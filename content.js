@@ -1,8 +1,8 @@
 (() => {
   // Static source stamp: never call the runtime manifest API from an injected
   // page script. The runtime API can disappear after a hot extension reload.
-  const INSPECTOR_VERSION = '0.1.21';
-  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.21-20261202-r1';
+  const INSPECTOR_VERSION = '0.1.22';
+  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.22-20261202-r2';
   const PAGE_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   // The main collector and the additive Driver-support probe are two IIFEs in
   // the same content-script world. Link their shutdowns by this *instance-local*
@@ -79,6 +79,16 @@
   let latestQolHandshake = null;
   let qolPresenceTimer = null;
   const recentQolTelemetryFingerprints = new Map();
+  const criticalSpeedDeliveryKeys = new Map(); // bounded, document-local exact delivery identities
+  const localQolTraceGroups=new Map();let localQolTraceGroupSerial=0;
+  function localQolTraceGroup(value){
+    if(typeof value!=='string'||!value||value==='[REDACTED]')return null;
+    if(!localQolTraceGroups.has(value)){
+      localQolTraceGroups.set(value,++localQolTraceGroupSerial);
+      if(localQolTraceGroups.size>64)localQolTraceGroups.delete(localQolTraceGroups.keys().next().value);
+    }
+    return localQolTraceGroups.get(value);
+  }
   const QOL_TELEMETRY_DEDUPE_MS = 250;
   const QOL_HEARTBEAT_DEDUPE_MS = 60_000;
   const PRESSURE_VISIBLE_MS = 120_000;
@@ -1478,6 +1488,85 @@ function quotaGenerationMetadata(v){
     }
   }
 
+  // Native navigation only: no generic click target, chat text, href or coordinates.
+  const NATIVE_NAV_CONTROLS = Object.freeze({
+    'NavigationHeader-MenuToggleButton':'sidebar',
+    'Navigation-CreateMenuButton':'create',
+    'Navigation-MyCreationsMenuButton':'my-creations'
+  });
+  const NATIVE_NAV_ITEMS = Object.freeze({
+    create:['Navigation-CreateChatbotLink','nav-create-lorebook','nav-create-rulebook','nav-create-group','Navigation-CreateVoiceLink'],
+    'my-creations':['Navigation-MyChatbotsLink','Navigation-MyLorebooksLink','nav-my-rulebooks','Navigation-MyGroupChatsLink','Navigation-MyVoicesLink']
+  });
+  const NATIVE_NAV_SELECTOR = Object.keys(NATIVE_NAV_CONTROLS).map(id=>`button[data-testid="${id}"]`).join(',');
+  const NATIVE_NAV_LABELS = new Set(['Create','My Creations','Create-dropdown','My Creations-dropdown','navigation-button-menu-toggle-desktop']);
+  let nativeNavPending=null, nativeNavSequence=0;
+  function nativeNavLabel(button) {
+    const aria=button.getAttribute('aria-label');
+    if(aria!==null)return NATIVE_NAV_LABELS.has(aria)?aria:null;
+    const label=button.textContent.trim().replace(/\s+/g,' ');
+    return NATIVE_NAV_LABELS.has(label)?label:null;
+  }
+  function nativeNavSnapshot() {
+    const nav=document.querySelector('nav[data-testid="Navigation"]');
+    if(!nav)return {mode:'unavailable',declaredWidthPx:null,menus:{}};
+    // Inline declaration, not a forced layout measurement. Preserve unknown modes.
+    const match=String(nav.style.width||'').match(/^(\d+(?:\.\d+)?)px$/);
+    const width=match?Number(match[1]):null;
+    const mode=width===220?'full':width===54?'mini':'unknown';
+    const menus={};
+    for(const [control,menu] of Object.entries(NATIVE_NAV_CONTROLS)) {
+      if(menu==='sidebar')continue;
+      const b=nav.querySelector(`button[data-testid="${control}"]`);
+      const aria=b?.getAttribute('aria-expanded');
+      const chevron=b?.querySelector('.lucide-chevron-up')?'up':b?.querySelector('.lucide-chevron-down')?'down':null;
+      const inlineItems=[],outsideItems=[];
+      for(const id of NATIVE_NAV_ITEMS[menu]) {
+        const selector=`[data-testid="${id}"]`;
+        if(nav.querySelector(selector))inlineItems.push(id);
+        // Known stable item identities only; no arbitrary portal text or links.
+        if([...document.querySelectorAll(selector)].some(el=>!nav.contains(el)))outsideItems.push(id);
+      }
+      menus[menu]={present:!!b,label:b?nativeNavLabel(b):null,ariaExpanded:aria==='true'?true:aria==='false'?false:null,chevron,inlineItems,outsideItems};
+    }
+    return {mode,declaredWidthPx:width,menus};
+  }
+  function finishNativeNav(reason, sample=true) {
+    const p=nativeNavPending;if(!p)return;
+    nativeNavPending=null;clearTimeout(p.timer);
+    if(!settings?.recording||!settings?.captureDom||extensionContextInvalidated)return;
+    const sameRoute=p.path===location.pathname;
+    emit({type:'dom',subtype:'native-navigation-result',navigationRef:p.ref,control:p.control,reason:sameRoute?reason:'route-changed',elapsedMs:Math.max(0,Math.round(performance.now()-p.started)),syntheticSidebarClicks:p.syntheticSidebarClicks,syntheticTargetClicks:p.syntheticTargetClicks,after:sample&&sameRoute?nativeNavSnapshot():null});
+  }
+  function observeNativeNavClick(e) {
+    if(!settings?.recording||!settings?.captureDom||extensionContextInvalidated||isQolWorkerPage())return;
+    const b=e.target?.closest?.(NATIVE_NAV_SELECTOR);
+    const nav=b?.closest?.('nav[data-testid="Navigation"]');
+    if(!b||!nav){if(nativeNavPending)finishNativeNav('intervening-click',false);return;}
+    const control=NATIVE_NAV_CONTROLS[b.getAttribute('data-testid')];
+    // QoL's current workaround dispatches a native hamburger click, then at
+    // most one target click. Retain the original trusted activation and sample
+    // its final state; these synthetic clicks are evidence, not attributed to
+    // a particular extension, and are never counted as additional user clicks.
+    if(e.isTrusted!==true){
+      const p=nativeNavPending;
+      if(p?.miniTarget&&(control==='sidebar'||control===p.control)&&p.path===location.pathname&&performance.now()-p.started<=1000){
+        const field=control==='sidebar'?'syntheticSidebarClicks':'syntheticTargetClicks';
+        p[field]++;
+        if(p[field]>1){finishNativeNav('intervening-click',false);return;}
+        clearTimeout(p.timer);p.timer=setTimeout(()=>{if(nativeNavPending===p)finishNativeNav('followup-sample');},Math.max(0,1100-(performance.now()-p.started)));
+      }else if(p)finishNativeNav('intervening-click',false);
+      return;
+    }
+    finishNativeNav('superseded',false);
+    const ref=++nativeNavSequence;
+    const before=nativeNavSnapshot();
+    const p={ref,control,path:location.pathname,started:performance.now(),timer:null,miniTarget:before.mode==='mini'&&control!=='sidebar',syntheticSidebarClicks:0,syntheticTargetClicks:0};
+    nativeNavPending=p;
+    emit({type:'dom',subtype:'native-navigation-click',navigationRef:ref,control,label:nativeNavLabel(b),before});
+    p.timer=setTimeout(()=>{if(nativeNavPending===p)finishNativeNav('followup-sample');},350);
+  }
+
   function installInteractionCapture() {
     if (interactionCaptureInstalled) return;
     interactionCaptureInstalled = true;
@@ -1487,6 +1576,7 @@ function quotaGenerationMetadata(v){
     // are safer for idle attribution.
     const activeEvents = ['pointerdown', 'keydown', 'input', 'touchstart', 'wheel'];
     for (const name of activeEvents) window.addEventListener(name, e => {
+      if(e.isTrusted===true&&nativeNavPending)finishNativeNav('intervening-input',false);
       noteActivity(name);
       lastPhysicalInput = { ts:Date.now(), kind:name };
       if (name === 'wheel' || name === 'touchstart' || (name === 'keydown' && /^(?:ArrowUp|ArrowDown|PageUp|PageDown|Home|End|Space| )$/.test(String(e.key || '')))) lastScrollInputAt = Date.now();
@@ -1505,16 +1595,22 @@ function quotaGenerationMetadata(v){
     }, false);
     window.addEventListener('blur', e => {
       if (e.target !== window) return;
+      if(nativeNavPending)finishNativeNav('intervening-input',false);
       windowFocused = false;
       emit({ type: 'lifecycle', subtype: 'window-blur', interaction: interactionState() });
     }, false);
 
     document.addEventListener('visibilitychange', () => {
+      if(document.visibilityState!=='visible'&&nativeNavPending)finishNativeNav('intervening-input',false);
       windowFocused = document.hasFocus();
       emit({ type: 'lifecycle', subtype: 'visibility-change', visibilityState: document.visibilityState, interaction: interactionState() });
       observeNativeTier('visibility-change'); loreFormWitness('visibility-change');
     }, true);
 
+    // Observe at window capture before QoL may stop the event at document.
+    window.addEventListener('click', e => {
+      try { observeNativeNavClick(e); } catch (_) {}
+    }, {capture:true,passive:true});
     document.addEventListener('click', e => {
       if(!settings?.recording||!loreImportContext())return;
       const save=e.target?.closest?.('button[aria-label="Save"]');
@@ -1528,11 +1624,13 @@ function quotaGenerationMetadata(v){
       setTimeout(() => samplePagePressure('page-show'), 250);
     });
     window.addEventListener('pagehide', e => {
+      finishNativeNav('pagehide',false);
       finalizeAbandonedGenerationWindows('page-hidden-before-dom-check');
       emit({ type: 'lifecycle', subtype: 'page-hide', persisted: !!e.persisted, interaction: interactionState() });
       flushTransientAggregates('pagehide');
     });
     document.addEventListener('freeze', () => {
+      finishNativeNav('freeze',false);
       finalizeAbandonedGenerationWindows('page-frozen-before-dom-check');
       emit({ type: 'lifecycle', subtype: 'page-freeze', interaction: interactionState() });
       flushTransientAggregates('freeze');
@@ -2579,6 +2677,8 @@ function quotaGenerationMetadata(v){
       qolBuild: buildLabel ? buildLabel.slice(0, 160) : null,
       qolSessionId: sessionId ? String(sessionId).slice(0, 200) : null,
       traceSessionId: traceSessionId ? String(traceSessionId).slice(0, 200) : null,
+      // Local ordinal, not a raw session identifier or credential fingerprint.
+      qolTraceGroup: localQolTraceGroup(traceSessionId),
       workerSessionId: workerSessionId ? String(workerSessionId).slice(0, 200) : null,
       // Export sanitization redacts raw session IDs. Keep a bounded one-way
       // worker group fingerprint for distinguishing concurrent worker streams.
@@ -2680,7 +2780,20 @@ function quotaGenerationMetadata(v){
     ].join('|');
     return { strong:[...new Set(strong)], fallback, hasSeq };
   }
+  function isCriticalSpeedTelemetry(e){return e.feature==='research-export'&&['speed-part-verified','speed-resource-cleanup','speed-terminal-completion'].includes(e.subtype);}
   function shouldDedupeQolTelemetry(e, eventTs, receivedAt) {
+    if(isCriticalSpeedTelemetry(e)&&Number.isSafeInteger(e.traceSeq)&&e.traceSeq>=0&&(e.traceSessionId||e.qolSessionId)){
+      const key=JSON.stringify([e.traceSessionId||e.qolSessionId,e.traceSeq]);
+      // Keep conflicting copies for report-side ambiguity detection; never
+      // deduplicate distinct sequence numbers by approximate timing.
+      const fingerprint=JSON.stringify([e.subtype,eventTs,e.payload]);
+      const prior=criticalSpeedDeliveryKeys.get(key);
+      if(prior===fingerprint)return true;
+      if(prior!==undefined)return false;
+      criticalSpeedDeliveryKeys.set(key,fingerprint);
+      if(criticalSpeedDeliveryKeys.size>1024)criticalSpeedDeliveryKeys.delete(criticalSpeedDeliveryKeys.keys().next().value);
+      return false;
+    }
     const heartbeatLike = /handshake|hello|presence|ready|initialized|init|heartbeat/.test(e.subtype || '');
     const dedupeMs = heartbeatLike ? QOL_HEARTBEAT_DEDUPE_MS : Math.max(QOL_TELEMETRY_DEDUPE_MS, 5000);
     const identity = qolTelemetryDedupeIdentity(e, eventTs);
@@ -2750,6 +2863,8 @@ function quotaGenerationMetadata(v){
     const eventTs = traceEventTs(e, receivedAt);
     e = sanitizeMemoryProbeDiagnostic(noteQolTraceSequence({ ...e, ts: eventTs, receivedAt }));
     if (shouldDedupeQolTelemetry(e, eventTs, receivedAt)) return;
+    // Delayed boundaries are historical evidence, not fresh operation context.
+    if(isCriticalSpeedTelemetry(e)){emit(e);return;}
 
     recentQol.push(e);
     while (recentQol.length > 500 || (recentQol[0] && receivedAt - recentQol[0].receivedAt > 120_000)) recentQol.shift();
@@ -2896,6 +3011,7 @@ function quotaGenerationMetadata(v){
         // Keep only a bounded sample of high-frequency trace data on mobile.
         // Privacy rules and the detailed-tracing setting still apply unchanged.
         if (IS_MOBILE_LIGHTWEIGHT && mobileTraceAccepted >= MOBILE_TRACE_EVENTS_PER_SECOND &&
+            !isCriticalSpeedTelemetry(event) &&
             !/^(handshake|hello|presence|error|operation-failed)/.test(event.subtype || '')) {
           mobileTraceDropped++;
           continue;
@@ -3593,6 +3709,7 @@ function quotaGenerationMetadata(v){
     const wasDomCapture = !!previousSettings.captureDom;
     const wasPerformanceCapture = !!previousSettings.capturePerformance;
     const nextSettings = { ...previousSettings, ...(changes.sci_settings.newValue || {}) };
+    if (wasRecording && (!nextSettings.recording || !nextSettings.captureDom)) finishNativeNav('capture-disabled',false);
     if (wasRecording && nextSettings.recording === false) flushTransientAggregates('recording-stopped');
     settings = nextSettings;
     configureSct(settings);
@@ -3603,6 +3720,7 @@ function quotaGenerationMetadata(v){
       emit({type:'performance',subtype:'qol-trace-capture-config',enabled:qolInternalsEnabled(),traceLevel:effectiveQolTraceLevel(),qolIdentity:passiveQolIdentity()});
     }
     const recordingChanged = wasRecording !== (settings.recording !== false);
+    if(recordingChanged||wasQolInternals!==qolInternalsEnabled())criticalSpeedDeliveryKeys.clear();
     const performanceChanged = !!nextSettings.capturePerformance !== wasPerformanceCapture;
     const domChanged = !!nextSettings.captureDom !== wasDomCapture;
     if (recordingChanged || performanceChanged || domChanged) {
@@ -3703,8 +3821,8 @@ function quotaGenerationMetadata(v){
   })();
   // Share the main collector's immutable source stamp; do not access runtime
   // manifest APIs from the Driver-support content-script probe.
-  const inspectorVersion = contentLifetime?.version || '0.1.21';
-  const inspectorBuildId = contentLifetime?.buildId || 'sci-content-0.1.21-20261202-r1';
+  const inspectorVersion = contentLifetime?.version || '0.1.22';
+  const inspectorBuildId = contentLifetime?.buildId || 'sci-content-0.1.22-20261202-r2';
 
   function stopStaleHeartbeat() {
     if (stopped) return;
