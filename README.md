@@ -1,2 +1,13 @@
-# spicychat-inspector
-https://addons.mozilla.org/en-US/firefox/addon/spicychat-inspector/
+# SpicyChat Inspector
+
+[Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/spicychat-inspector/) · [GitHub releases](https://github.com/drachescript/spicychat-inspector/releases)
+
+## GitHub builds and releases
+
+Pushes to `main` and manually dispatched runs on `main` validate JavaScript, build and check Chrome and Firefox ZIPs, run Firefox lint, and upload the validated artifacts. Only a successful current-main build may publish. Pull requests are validation-only.
+
+The canonical release version is `manifest.json`'s `version`, with a matching newest section in `CHANGELOG.md`. A new version creates its stable release. A same-version push replaces the current version's assets and updates its tag; older versions are never renamed or rebuilt. Both downloads and SHA-256 checksums are published alongside the version's changelog section. A rolling `dev-build` prerelease publishes the same validated snapshot with dev filenames; it is not a separate extension identity.
+
+The automated Python builder mirrors the local BAT package selection, Firefox manifest conversion (existing AMO ID, desktop and Android 142+), and reviewed attribution fixes. It refuses changed attribution patterns or unreviewed background import ordering rather than shipping an unverified conversion. The original local BAT tools remain independent and unchanged.
+
+To build locally from a clean checkout with Python 3: `python3 scripts/build_inspector.py`. Output is written to `dist/`. GitHub ZIPs are unsigned browser-extension packages, not automatic Chrome Web Store or AMO submissions.
