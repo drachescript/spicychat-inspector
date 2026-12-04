@@ -15,3 +15,7 @@ To build locally from a clean checkout with Python 3: `python3 scripts/build_ins
 ### Manifest formatting
 
 CI normalizes valid manifest JSON to UTF-8 without BOM, two-space indentation and LF with one final newline before validation. The tested repair is committed to main, then a fresh build is dispatched before publishing. Run `python3 scripts/normalize_manifest.py` locally or use `--check` to verify. Invalid or ambiguous JSON is rejected; no permissions, version, fields or array ordering are guessed or changed. The local BAT builders remain unchanged.
+
+### CI-only tests
+
+Keep `scripts/diagnostic-reporting.test.cjs`, `scripts/test_build_inspector.py` and `scripts/test_normalize_manifest.py` in source control. These offline regression tests are required by the release workflow but are excluded from both browser packages. Run the diagnostic suite locally with `node --test scripts/diagnostic-reporting.test.cjs`. The old standalone `tests/` folder is not needed.

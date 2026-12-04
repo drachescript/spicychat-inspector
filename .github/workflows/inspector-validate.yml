@@ -35,7 +35,7 @@ jobs:
           set -euo pipefail
           for file in ./*.js; do node --check "$file"; done
       - name: Test diagnostic reporting
-        run: node --test tests/diagnostic-reporting.test.cjs
+        run: node --test scripts/diagnostic-reporting.test.cjs
       - name: Test release packaging
         run: python3 scripts/test_build_inspector.py
       - name: Build both browser packages
