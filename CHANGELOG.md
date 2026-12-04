@@ -1,3 +1,9 @@
+## 0.1.24
+- Recognize normal Research Export verified-part, cleanup and terminal markers using the existing bounded critical delivery path. Associate delayed observations by source time and observed run scope; keep conflicts and missing start/terminal evidence explicit.
+- Preserve normal export configuration, cumulative messages/Memory reads, per-attempt part counts, cleanup observations and historical character retention failures in compact reports. These are producer reports, not independent ZIP verification.
+- Retain expanded Speed history timing, request/pagination and pacing metrics from QoL v0.3.14 without changing Speed export behavior.
+- No additional requests, polling, permissions or browser actions.
+
 ## 0.1.23
 - Extended Native Lorebook Research with bounded Chatbot detail book-list observations and type-only Persona attach schema witnesses from existing captured responses. Report-local equality references and prior observations are not effective attachment state; unknown native fields, activation and token allocation remain unresolved. No extra requests, polling or response reads.
 - Added independent passive Native Lorebook Research reporting for retained native inventory chronology, entry edits/priorities, duplicate inventory rows, successful Persona attachment operations and generation correlation. Native activation, actual insertion order, effective attachment state, deduplication and token allocation remain unknown. No capture, network or prompt changes.

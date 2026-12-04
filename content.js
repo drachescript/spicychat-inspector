@@ -1,8 +1,8 @@
 (() => {
   // Static source stamp: never call the runtime manifest API from an injected
   // page script. The runtime API can disappear after a hot extension reload.
-  const INSPECTOR_VERSION = '0.1.23';
-  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.23-20261203-r1';
+  const INSPECTOR_VERSION = '0.1.24';
+  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.24-20261204-r1';
   const PAGE_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   // The main collector and the additive Driver-support probe are two IIFEs in
   // the same content-script world. Link their shutdowns by this *instance-local*
@@ -79,7 +79,7 @@
   let latestQolHandshake = null;
   let qolPresenceTimer = null;
   const recentQolTelemetryFingerprints = new Map();
-  const criticalSpeedDeliveryKeys = new Map(); // bounded, document-local exact delivery identities
+  const criticalExportDeliveryKeys = new Map(); // bounded, document-local exact delivery identities
   const localQolTraceGroups=new Map();let localQolTraceGroupSerial=0;
   function localQolTraceGroup(value){
     if(typeof value!=='string'||!value||value==='[REDACTED]')return null;
@@ -2792,18 +2792,18 @@ function quotaGenerationMetadata(v){
     ].join('|');
     return { strong:[...new Set(strong)], fallback, hasSeq };
   }
-  function isCriticalSpeedTelemetry(e){return e.feature==='research-export'&&['speed-part-verified','speed-resource-cleanup','speed-terminal-completion'].includes(e.subtype);}
+  function isCriticalExportTelemetry(e){return e.feature==='research-export'&&['speed-part-verified','speed-resource-cleanup','speed-terminal-completion','normal-part-verified','normal-resource-cleanup','normal-terminal-completion'].includes(e.subtype);}
   function shouldDedupeQolTelemetry(e, eventTs, receivedAt) {
-    if(isCriticalSpeedTelemetry(e)&&Number.isSafeInteger(e.traceSeq)&&e.traceSeq>=0&&(e.traceSessionId||e.qolSessionId)){
+    if(isCriticalExportTelemetry(e)&&Number.isSafeInteger(e.traceSeq)&&e.traceSeq>=0&&(e.traceSessionId||e.qolSessionId)){
       const key=JSON.stringify([e.traceSessionId||e.qolSessionId,e.traceSeq]);
       // Keep conflicting copies for report-side ambiguity detection; never
       // deduplicate distinct sequence numbers by approximate timing.
       const fingerprint=JSON.stringify([e.subtype,eventTs,e.payload]);
-      const prior=criticalSpeedDeliveryKeys.get(key);
+      const prior=criticalExportDeliveryKeys.get(key);
       if(prior===fingerprint)return true;
       if(prior!==undefined)return false;
-      criticalSpeedDeliveryKeys.set(key,fingerprint);
-      if(criticalSpeedDeliveryKeys.size>1024)criticalSpeedDeliveryKeys.delete(criticalSpeedDeliveryKeys.keys().next().value);
+      criticalExportDeliveryKeys.set(key,fingerprint);
+      if(criticalExportDeliveryKeys.size>1024)criticalExportDeliveryKeys.delete(criticalExportDeliveryKeys.keys().next().value);
       return false;
     }
     const heartbeatLike = /handshake|hello|presence|ready|initialized|init|heartbeat/.test(e.subtype || '');
@@ -2876,7 +2876,7 @@ function quotaGenerationMetadata(v){
     e = sanitizeMemoryProbeDiagnostic(noteQolTraceSequence({ ...e, ts: eventTs, receivedAt }));
     if (shouldDedupeQolTelemetry(e, eventTs, receivedAt)) return;
     // Delayed boundaries are historical evidence, not fresh operation context.
-    if(isCriticalSpeedTelemetry(e)){emit(e);return;}
+    if(isCriticalExportTelemetry(e)){emit(e);return;}
 
     recentQol.push(e);
     while (recentQol.length > 500 || (recentQol[0] && receivedAt - recentQol[0].receivedAt > 120_000)) recentQol.shift();
@@ -3023,7 +3023,7 @@ function quotaGenerationMetadata(v){
         // Keep only a bounded sample of high-frequency trace data on mobile.
         // Privacy rules and the detailed-tracing setting still apply unchanged.
         if (IS_MOBILE_LIGHTWEIGHT && mobileTraceAccepted >= MOBILE_TRACE_EVENTS_PER_SECOND &&
-            !isCriticalSpeedTelemetry(event) &&
+            !isCriticalExportTelemetry(event) &&
             !/^(handshake|hello|presence|error|operation-failed)/.test(event.subtype || '')) {
           mobileTraceDropped++;
           continue;
@@ -3735,7 +3735,7 @@ function quotaGenerationMetadata(v){
       emit({type:'performance',subtype:'qol-trace-capture-config',enabled:qolInternalsEnabled(),traceLevel:effectiveQolTraceLevel(),qolIdentity:passiveQolIdentity()});
     }
     const recordingChanged = wasRecording !== (settings.recording !== false);
-    if(recordingChanged||wasQolInternals!==qolInternalsEnabled())criticalSpeedDeliveryKeys.clear();
+    if(recordingChanged||wasQolInternals!==qolInternalsEnabled())criticalExportDeliveryKeys.clear();
     const performanceChanged = !!nextSettings.capturePerformance !== wasPerformanceCapture;
     const domChanged = !!nextSettings.captureDom !== wasDomCapture;
     if (recordingChanged || performanceChanged || domChanged) {
@@ -3836,8 +3836,8 @@ function quotaGenerationMetadata(v){
   })();
   // Share the main collector's immutable source stamp; do not access runtime
   // manifest APIs from the Driver-support content-script probe.
-  const inspectorVersion = contentLifetime?.version || '0.1.23';
-  const inspectorBuildId = contentLifetime?.buildId || 'sci-content-0.1.23-20261203-r1';
+  const inspectorVersion = contentLifetime?.version || '0.1.24';
+  const inspectorBuildId = contentLifetime?.buildId || 'sci-content-0.1.24-20261204-r1';
 
   function stopStaleHeartbeat() {
     if (stopped) return;

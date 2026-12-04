@@ -3597,7 +3597,7 @@ function isResearchExportEvent(e) {
 
 // Report-only telemetry. Do not interpret a missing worker or terminal marker as failure.
 function diagnosticNumber(v) { return typeof v==='number' && Number.isFinite(v) && v>=0 ? v : null; }
-const RESEARCH_BOUNDARY_PHASES = new Set(['speed-startup','speed-discovery-start','speed-discovery-reused','startup','discovery-start','discovery-complete','scan-terminal','retrieval-start','retrieval-loop-complete','worker-entry-drain-observed','archive-assembly-start','archive-assembly-complete','download-initiation','download-verification-start','download-verified','speed-part-verified','speed-part-recovered','verified-checkpoints-start','verified-checkpoints-progress','verified-checkpoints-complete','local-export-complete','github-staging-start','github-staging-complete','terminal-completion']);
+const RESEARCH_BOUNDARY_PHASES = new Set(['speed-startup','speed-discovery-start','speed-discovery-reused','startup','normal-run-configuration','discovery-checkpoint-reused','fresh-index-initialized','retrieval-resumed','github-staging-incomplete','discovery-start','discovery-complete','scan-terminal','retrieval-start','retrieval-loop-complete','worker-entry-drain-observed','archive-assembly-start','archive-assembly-complete','download-initiation','download-verification-start','download-verified','speed-part-verified','speed-part-recovered','verified-checkpoints-start','verified-checkpoints-progress','verified-checkpoints-complete','local-export-complete','github-staging-start','github-staging-complete','terminal-completion']);
 const RESEARCH_OUTCOMES = new Set(['completed','failed','cancelled','aborted','paused','success','stopped','interrupted']);
 function compactResearchRunPayload(e) {
   const p=e.payload||{}, out={};
@@ -3637,7 +3637,7 @@ function researchRunTiming(events,row){
 }
 // New QoL phase boundaries support messages-only exports even when no normal
 // operation-start/end marker is emitted. Work exclusively with bounded fields.
-function addStructuredResearchRuns(events,runs,criticalEvidence){
+function addStructuredResearchRuns(events,runs,criticalEvidence,normalEvidence){
   const pages=new Map(),seen=new Set();
   for(const e of events){
     if(!e.pageId||e.type!=='qol'||e.feature!=='research-export'||!['phase-boundary','phase-outlier','visibility-transition'].includes(e.subtype))continue;
@@ -3647,7 +3647,7 @@ function addStructuredResearchRuns(events,runs,criticalEvidence){
     const op=e.operation||e.payload?.operation||null;
     const key=JSON.stringify([e.pageId,SCI_DIAG.traceGroup(e),e.subtype,ts,e.traceSeq??null,op,p.phase,p.partNumber,p.verifiedParts,p.conversations,p.outcome,p.bytes]);
     if(seen.has(key))continue;seen.add(key);
-    const row={ts,subtype:e.subtype,operation:op,session:SCI_DIAG.traceGroup(e),...p};
+    const row={ts,subtype:e.subtype,operation:op,session:SCI_DIAG.traceGroup(e),traceSeq:e.traceSeq,...p};
     const a=pages.get(e.pageId)||[];a.push(row);pages.set(e.pageId,a);
     if(e.subtype==='phase-boundary'&&p.phase==='speed-startup')runs.push({pageId:e.pageId,startTs:ts,endTs:null,kind:'speed',mode:'messages-only-speed',outcome:'terminal-not-observed',startup:null,completion:null,_qolSession:row.session});
   }
@@ -3658,6 +3658,37 @@ function addStructuredResearchRuns(events,runs,criticalEvidence){
   // start never proves that the earlier run ended. Missing receipts stay unknown.
   for(const a of grouped.values())for(let i=0;i<a.length;i++){
     const r=a[i],next=a[i+1]?.startTs??Infinity;
+    if(r.kind==='normal'){
+      // Normal's operation-end and ordinary phase boundary precede cleanup and
+      // its critical terminal. Use occurrence time rather than delivery order.
+      // Do not manufacture a run for a terminal with no observed start.
+      const scope=e=>e.pageId===r.pageId&&eventTs(e)>=r.startTs&&eventTs(e)<next&&(!r._normalSession||r._normalSession===SCI_DIAG.traceGroup(e));
+      const boundaries=(pages.get(r.pageId)||[]).filter(e=>e.ts>=r.startTs&&e.ts<next&&(!r._normalSession||r._normalSession===e.session)&&e.subtype==='phase-boundary');
+      const terminals=boundaries.filter(e=>e.phase==='terminal-completion');
+      const starts=boundaries.filter(e=>e.phase==='startup'||e.phase==='speed-startup');
+      const rows=normalEvidence.rows.filter(({e,p})=>scope(e)&&p.mode!=='speed');
+      const markers=rows.filter(x=>x.e.subtype==='normal-terminal-completion');
+      const conflicts=normalEvidence.conflictingRows.filter(({e})=>scope(e));
+      const c=markers.length===1?markers[0]:null,t=terminals.length===1?terminals[0]:null;
+      if(!rows.length&&!conflicts.length)continue;
+      const originalEnd=r.endTs,originalCompletion=r.completion;
+      r._originalNormalEnd={endTs:originalEnd,completion:originalCompletion,outcome:r.outcome};
+      const mismatch=(a,b)=>a!=null&&b!=null&&a!==b;
+      const otherStartup=starts.some(x=>x.phase!=='startup'||(x.ts!==r.startTs&&!(Number.isSafeInteger(r._normalStartSeq)&&x.traceSeq===r._normalStartSeq+1)));
+      const ambiguous=starts.length>1||otherStartup||terminals.length>1||markers.length>1||conflicts.some(x=>x.e.subtype==='normal-terminal-completion')||!!(c&&((t&&(eventTs(c.e)<t.ts||mismatch(c.p.outcome,t.outcome)||mismatch(c.p.verifiedParts,t.verifiedParts)))||(originalEnd!=null&&(eventTs(c.e)<originalEnd||mismatch(c.p.outcome,originalCompletion?.outcome??(r.outcome==='unknown'?null:r.outcome))||mismatch(c.p.verifiedParts,originalCompletion?.verifiedParts)))));
+      if(ambiguous){r._normalAmbiguous=true;continue;}
+      if(c?.p.outcome){
+        r.endTs=eventTs(c.e);r.outcome=c.p.outcome;
+        r.completion={...originalCompletion,...c.p,phases:{...originalCompletion?.phases,...c.p.phases},operationEndTs:originalEnd,terminalEvidence:originalEnd!=null?'qol-operation-end-and-normal-terminal-event':t?'qol-phase-boundary-and-normal-terminal-event':'qol-normal-terminal-event'};
+        r._normalTerminalAccepted=true;
+      }
+      // Cleanup can follow operation-end. With no critical terminal, do not
+      // extend a known run past its end on the basis of cleanup alone.
+      r._criticalNormalRows=rows.filter(x=>eventTs(x.e)<=(r.endTs??Infinity));
+      r._normalConflictParts=conflicts.filter(x=>x.e.subtype==='normal-part-verified').map(x=>x.p.partNumber).filter(n=>Number.isSafeInteger(n)&&n>0);
+      r._normalCleanupConflict=conflicts.some(x=>x.e.subtype==='normal-resource-cleanup');
+      continue;
+    }
     if(r.kind!=='speed')continue;
     const boundary=(pages.get(r.pageId)||[]).filter(e=>e.ts>=r.startTs&&e.ts<next&&(!r._qolSession||r._qolSession===e.session)&&e.subtype==='phase-boundary');
     const terminals=boundary.filter(e=>e.phase==='terminal-completion');
@@ -3680,11 +3711,13 @@ function addStructuredResearchRuns(events,runs,criticalEvidence){
     const overlaps=a.some(o=>o!==r&&o.startTs<=(r.endTs??Infinity)&&(o.endTs??Infinity)>=r.startTs);
     if(overlaps){r.structured={association:'ambiguous-overlapping-starts',note:'No phase or part metrics assigned across overlapping runs.'};
       // A terminal on an overlapping Speed scope is not uniquely attributable.
-      if(r.kind==='speed'){r.endTs=null;r.completion=null;r.outcome='terminal-not-observed';}continue;}
+      if(r.kind==='speed'){r.endTs=null;r.completion=null;r.outcome='terminal-not-observed';}else if(r._normalTerminalAccepted&&r._originalNormalEnd)Object.assign(r,r._originalNormalEnd);continue;}
+    if(r._normalAmbiguous){r.structured={association:'ambiguous-normal-critical-markers',note:'Conflicting or multiple normal run boundaries; critical evidence not attributed.'};continue;}
     if(r.terminalAmbiguous){r.structured={association:'ambiguous-terminal-markers',note:'Multiple terminal markers; no completion inferred.'};continue;}
-    const within=(pages.get(r.pageId)||[]).filter(e=>e.ts>=r.startTs&&e.ts<next&&(!r._qolSession||r._qolSession===e.session)&&e.ts<=(r.endTs??Infinity));
+    const group=r._qolSession||(r._criticalNormalRows?.length?r._normalSession:null);
+    const within=(pages.get(r.pageId)||[]).filter(e=>e.ts>=r.startTs&&e.ts<next&&(!group||group===e.session)&&e.ts<=(r.endTs??Infinity));
     const boundaries=within.filter(e=>e.subtype==='phase-boundary');
-    if(!boundaries.length)continue;
+    if(!boundaries.length&&!r._criticalNormalRows?.length)continue;
     const first=phase=>boundaries.find(e=>e.phase===phase)||null;
     const last=phase=>boundaries.filter(e=>e.phase===phase).at(-1)||null;
     const discovery=first('discovery-complete'), retrieval=first('retrieval-start'), terminal=last('terminal-completion');
@@ -3722,8 +3755,8 @@ function addStructuredResearchRuns(events,runs,criticalEvidence){
       retrievalStartTs:retrieval?.ts??null,retrievalCompleteTs:complete?.ts??null,localExportCompleteTs:localComplete?.ts??null,terminalBoundaryTs:terminal?.ts??null,
       retrievalToTerminalMs:complete&&terminal&&terminal.ts>=complete.ts?terminal.ts-complete.ts:null,
       retrievalToLocalCompletionMs:complete&&localComplete&&localComplete.ts>=complete.ts?localComplete.ts-complete.ts:null,
-      lastObservedBoundaryTs:boundaries.at(-1).ts,elapsedThroughLastBoundaryMs:boundaries.at(-1).ts-r.startTs,
-      reportedVerifiedConversations:lastCount?.conversations??null,reportedVerifiedParts:lastCount?.verifiedParts??terminal?.verifiedParts??null,
+      lastObservedBoundaryTs:boundaries.at(-1)?.ts??null,elapsedThroughLastBoundaryMs:boundaries.length?boundaries.at(-1).ts-r.startTs:null,
+      reportedVerifiedConversations:lastCount?.conversations??null,reportedVerifiedParts:lastCount?.verifiedParts??terminal?.verifiedParts??(r.kind==='normal'&&r._normalTerminalAccepted?r.completion?.verifiedParts:null)??null,
       reportedMessages:lastCount?.messages??terminal?.messages??null,checkpointCounterRegressions:counterRegressions,
       observedVerificationIntervals:intervals.slice(-100),observedVerificationIntervalCount:intervals.length,
       partNumbersObserved:parts.length,uniquelyObservedVerifiedDownloads:unique.length,ambiguousPartNumbers:ambiguousParts,
@@ -3731,6 +3764,19 @@ function addStructuredResearchRuns(events,runs,criticalEvidence){
       nativePacingRequestedMs:pacing.nativePacingRequested?.wallMs??null,nativePacingActualMs:pacing.nativePacingActual?.wallMs??null,
       reportedFailureOutliers:failures.length,recentFailureOutliers:failures.slice(-20).map(e=>({ts:e.ts,operation:safeFailures.has(e.operation)?e.operation:'other-or-unreported',outcome:e.outcome,durationMs:e.durationMs??null})),
       note:'Phase and part evidence is QoL-reported, not independent ZIP validation. Speed checkpoint counts may include resumed work; interval rates use differences between observed checkpoints only. Download verification does not imply checkpoint persistence or whole-run completion. Missing metrics are unknown. Wall times may overlap.'};
+    if(r.kind==='normal'){
+      const configuration=within.filter(x=>x.subtype==='phase-boundary'&&x.phase==='normal-run-configuration');
+      const critical=r._criticalNormalRows||[],commits=critical.filter(x=>x.e.subtype==='normal-part-verified'),cleanups=critical.filter(x=>x.e.subtype==='normal-resource-cleanup');
+      const groups=new Map();for(const c of commits){const n=c.p.partNumber;if(!Number.isSafeInteger(n)||n<1)continue;const a=groups.get(n)||[];a.push(c);groups.set(n,a);}
+      const conflictParts=new Set(r._normalConflictParts||[]);for(const [n,a] of groups)if(a.length!==1)conflictParts.add(n);
+      const partCommits=[...groups].filter(([n])=>!conflictParts.has(n)).map(([,a])=>({ts:eventTs(a[0].e),...a[0].p}));
+      const terminalMarker=r._normalTerminalAccepted?critical.find(x=>x.e.subtype==='normal-terminal-completion'):null;
+      const cleanupCandidate=cleanups.length===1?cleanups[0]:null;
+      const cleanupMismatch=!!(cleanupCandidate&&terminalMarker&&((cleanupCandidate.p.outcome!=null&&cleanupCandidate.p.outcome!==terminalMarker.p.outcome)||(cleanupCandidate.p.verifiedParts!=null&&terminalMarker.p.verifiedParts!=null&&cleanupCandidate.p.verifiedParts!==terminalMarker.p.verifiedParts)));
+      const cleanupAmbiguous=cleanups.length>1||!!r._normalCleanupConflict||cleanupMismatch;
+      const cleanup=cleanupCandidate&&!cleanupAmbiguous?{ts:eventTs(cleanupCandidate.e),...cleanupCandidate.p}:null;
+      r.structured.normalDetails={configuration:configuration.length===1?configuration[0]:null,criticalDelivery:SCI_DIAG.criticalDelivery(critical),partCommitMarkers:commits.length,uniquelyObservedPartCommits:partCommits.length,ambiguousCommitParts:conflictParts.size,partCommits:partCommits.slice(-100),cleanup,cleanupAmbiguous,terminalMarker:terminalMarker?{ts:eventTs(terminalMarker.e),...terminalMarker.p}:null,reportedPartsThisAttempt:terminalMarker?.p.verifiedParts??null,processedConversations:terminalMarker?.p.conversations??null,selectedConversations:terminalMarker?.p.selected??null,historicalRetentionFailures:terminalMarker?.p.historicalRetentionFailures??null,note:'Normal part messagesRead and memoriesRead are running totals, not per-part counts. A part commit is distinct from download evidence; processed conversations are not necessarily verified. Database released means the exporter reference was released, not measured memory reclamation.'};
+    }
   }
 }
 function buildResearchRunDiagnostics(events) {
@@ -3739,24 +3785,27 @@ function buildResearchRunDiagnostics(events) {
     const raw=e.payload||{}, p=compactResearchRunPayload(e), op=e.operationId||p.id, ts=eventTs(e);
     if((e.operation||raw.operation)!=='run-resumable-archive')continue;
     if(!e.pageId)continue;
-    const dedup=JSON.stringify([e.pageId,e.subtype,op||null,ts]);if(seen.has(dedup))continue;seen.add(dedup);
-    const key=JSON.stringify([e.pageId,op]);
-    if(e.subtype==='operation-start'){if(!op||active.has(key))continue;const row={pageId:e.pageId,startTs:ts,endTs:null,kind:'normal',mode:p.reason||'unknown',outcome:'terminal-not-observed',startup:null,completion:null};runs.push(row);active.set(key,row);}
-    else if(e.subtype==='startup-ready'){const candidates=[...active.entries()].filter(([k,v])=>JSON.parse(k)[0]===e.pageId&&!v.startup&&v.startTs<=ts);if(candidates.length!==1){unmatchedStartup++;continue;}candidates[0][1].startup={ts,...p};}
+    const dedup=JSON.stringify([e.pageId,SCI_DIAG.traceGroup(e),e.subtype,op||null,ts]);if(seen.has(dedup))continue;seen.add(dedup);
+    const key=JSON.stringify([e.pageId,op,SCI_DIAG.traceGroup(e)]);
+    if(e.subtype==='operation-start'){if(!op||active.has(key))continue;const row={pageId:e.pageId,startTs:ts,endTs:null,kind:'normal',mode:p.reason||'unknown',outcome:'terminal-not-observed',startup:null,completion:null,_normalSession:SCI_DIAG.traceGroup(e),_normalStartSeq:e.traceSeq};runs.push(row);active.set(key,row);}
+    else if(e.subtype==='startup-ready'){const candidates=[...active.entries()].filter(([k,v])=>JSON.parse(k)[0]===e.pageId&&(!v._normalSession||v._normalSession===SCI_DIAG.traceGroup(e))&&!v.startup&&v.startTs<=ts);if(candidates.length!==1){unmatchedStartup++;continue;}candidates[0][1].startup={ts,...p};}
     else {const row=active.get(key);if(!row){unmatchedEnd++;continue;}row.endTs=ts;row.outcome=p.outcome||(['completed','failed','cancelled','aborted','paused','success'].includes(e.outcome)?e.outcome:'unknown');row.completion={durationMs:diagnosticNumber(e.durationMs),...p};active.delete(key);}
   }
   const critical=SCI_DIAG.criticalSpeedEvidence(events,compactResearchRunPayload);
-  addStructuredResearchRuns(events,runs,critical);
+  const normalCritical=SCI_DIAG.criticalSpeedEvidence(events,compactResearchRunPayload,SCI_DIAG.isCriticalNormal);
+  addStructuredResearchRuns(events,runs,critical,normalCritical);
   SCI_DIAG.enrichResearch(events,runs,compactResearchRunPayload);
   const associated=new Set(runs.filter(r=>r.structured?.association==='unique-document-run-window').flatMap(r=>r._criticalSpeedRows||[]));
   const criticalDelivery={...SCI_DIAG.criticalDelivery(critical.rows),duplicateCopies:critical.duplicates,conflictingIdentities:critical.conflictingIdentities,unassociatedMarkers:critical.rows.length-associated.size+critical.unscoped};
-  for(const r of runs){delete r._criticalSpeedRows;delete r._qolSession;}
+  const normalAssociated=new Set(runs.filter(r=>r.structured?.association==='unique-document-run-window').flatMap(r=>r._criticalNormalRows||[]));
+  const normalCriticalDelivery={...SCI_DIAG.criticalDelivery(normalCritical.rows),duplicateCopies:normalCritical.duplicates,conflictingIdentities:normalCritical.conflictingIdentities,unassociatedMarkers:normalCritical.rows.length-normalAssociated.size+normalCritical.unscoped};
+  for(const r of runs){for(const k of ['_criticalSpeedRows','_qolSession','_criticalNormalRows','_normalSession','_normalStartSeq','_normalAmbiguous','_normalTerminalAccepted','_normalConflictParts','_normalCleanupConflict','_originalNormalEnd'])delete r[k];}
   const outcomes={},byKind={normal:0,speed:0};for(const r of runs){outcomes[r.outcome]=(outcomes[r.outcome]||0)+1;byKind[r.kind]++;}
   for(const r of runs.slice(-20)){
     const overlaps=runs.some(o=>o!==r&&o.pageId===r.pageId&&o.startTs<=(r.endTs??Infinity)&&(o.endTs??Infinity)>=r.startTs);
     r.timing=overlaps?{note:'Overlapping runs on the same document; phase association unavailable.'}:researchRunTiming(events,r);
   }
-  return {runs:runs.length,byKind,outcomes,unmatchedStartup,unmatchedEnd,criticalDelivery,recent:runs.slice(-20),note:'QoL-reported wall times may overlap and include network/storage waits. A missing terminal marker is not proof of interruption or failure. Cache reuse counts require explicit telemetry or archive manifest evidence; faster discovery alone does not establish a cache hit.'};
+  return {runs:runs.length,byKind,outcomes,unmatchedStartup,unmatchedEnd,criticalDelivery,normalCriticalDelivery,recent:runs.slice(-20),note:'QoL-reported wall times may overlap and include network/storage waits. A missing terminal marker is not proof of interruption or failure. Cache reuse counts require explicit telemetry or archive manifest evidence; faster discovery alone does not establish a cache hit.'};
 }
 function buildDislikeFailureDiagnostics(events) {
   const workers=[], posts=new Map(), failures=[], seen=new Set(), reasons={};
@@ -4393,6 +4442,10 @@ function renderOverview() {
   }
   const criticalDelivery=s.researchExport?.runDiagnostics?.criticalDelivery;
   if(criticalDelivery&&(criticalDelivery.markers||criticalDelivery.conflictingIdentities||criticalDelivery.unassociatedMarkers))extra.push(`<div><strong>Speed critical delivery:</strong> ${criticalDelivery.markers} retained marker(s) · ${criticalDelivery.receivedOver1sLater} received over 1s later (${criticalDelivery.timedMarkers} timed) · ${criticalDelivery.duplicateCopies} duplicate copies · ${criticalDelivery.conflictingIdentities} conflicting identities · ${criticalDelivery.unassociatedMarkers} unassociated. <em>${esc(criticalDelivery.note)}</em></div>`);
+  const normalDelivery=s.researchExport?.runDiagnostics?.normalCriticalDelivery;
+  if(normalDelivery&&(normalDelivery.markers||normalDelivery.conflictingIdentities||normalDelivery.unassociatedMarkers))extra.push(`<div><strong>Normal export critical delivery:</strong> ${normalDelivery.markers} retained marker(s) · ${normalDelivery.receivedOver1sLater} received over 1s later · ${normalDelivery.duplicateCopies} duplicate copies · ${normalDelivery.conflictingIdentities} conflicting identities · ${normalDelivery.unassociatedMarkers} unassociated. <em>${esc(normalDelivery.note)}</em></div>`);
+  const normalRun=s.researchExport?.runDiagnostics?.recent?.filter(r=>r.kind==='normal'&&r.structured?.normalDetails).at(-1);
+  if(normalRun){const n=normalRun.structured.normalDetails;extra.push(`<div><strong>Normal export:</strong> ${esc(normalRun.outcome)} · ${n.reportedPartsThisAttempt??'unknown'} reported verified parts · ${n.processedConversations??'unknown'} processed conversations · ${n.uniquelyObservedPartCommits} unique part commit marker(s) · cleanup ${n.cleanup?'observed':'not observed'} · historical metadata retention failures ${n.historicalRetentionFailures??'unknown'}. <em>${esc(n.note)}</em></div>`);}
   if(s.researchExport?.runDiagnostics?.runs){const d=s.researchExport.runDiagnostics;extra.push(`<div><strong>Research Export runs:</strong> ${d.runs} observed · ${Object.entries(d.outcomes).map(([k,v])=>`${esc(k)} ×${v}`).join(' · ')}. ${d.recent.slice(-4).map(r=>`${esc(r.mode)}: discovery ${(r.structured?.discoveryReportedMs??r.startup?.phases?.discovery?.wallMs)!=null?((r.structured?.discoveryReportedMs??r.startup.phases.discovery.wallMs)/1000).toFixed(1)+'s':'not observed'}, ${esc(r.outcome)}`).join(' | ')}. <em>${esc(d.note)}</em></div>`);}
   if(s.researchExport?.runDiagnostics?.runs){const latest=s.researchExport.runDiagnostics.recent.filter(r=>r.kind==='speed'&&r.structured?.association==='unique-document-run-window').at(-1);if(latest){const d=latest.structured;extra.push(`<div><strong>Speed export (latest observed attempt):</strong> ${esc(latest.outcome)} · ${d.selectedConversations??'unknown'} discovered · ${d.reportedVerifiedConversations??'unknown'} reported checkpoint-verified conversations · ${d.reportedVerifiedParts??'unknown'} reported parts · ${d.uniquelyObservedVerifiedDownloads} uniquely observed download verifications${d.observedVerifiedDownloadBytes!=null?` · ${d.observedVerifiedDownloadBytes.toLocaleString()} reported verified bytes`:''}. <em>Partial part receipts are not terminal completion.</em></div>`);}}
   if(s.researchExport?.runDiagnostics?.runs){const d=s.researchExport.runDiagnostics.recent.filter(r=>r.structured?.speedDetails).at(-1)?.structured.speedDetails;if(d)extra.push(`<div><strong>Speed diagnostic detail:</strong> ${d.selectionReused===true?"reused selection":d.selectionReused===false?"new selection":"selection reuse unknown"} · ${d.expandedHistoryPageObservations} expanded page observation(s) · ${d.stagedConversations??"unknown"} staged · ${d.verifiedPartsThisAttempt??"unknown"} verified parts this attempt · phase timing scopes ${Object.values(d.scopedMetrics).filter(x=>x.available).length}/4 · cleanup ${d.cleanup?"observed":"not observed"}. <em>Scoped and aggregate times overlap; cleanup does not prove RAM reclamation.</em></div>`);}

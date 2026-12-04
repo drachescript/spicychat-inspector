@@ -2,7 +2,7 @@
 const SCI_DIAG = (() => {
   const number = v => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
   const ts = e => number(e?.ts) ?? 0;
-  const metricNames = new Set(('nativePacingRequested nativePacingActual nativePacingInterrupted speedBridgeRoundTrip speedBridgeTimingReceived speedBridgeTimingUnavailable speedNativeFetchBody speedNativeDecode speedBridgeHandler speedBridgeNonFetchWall speedResponseSerialize speedResponseParse speedNativeRequests speedAccountRequests speedListAttempts speedListAccepted speedHistoryAttempts speedHistoryAccepted speedHistoryRetries discoveryRetries discoveryGlobalRequests discoveryPerBotRequests discovery serialization compression encoding crc32 zipAssembly cancelDispatchSync downloadDispatchSync downloadVerificationWait checkpointDispatchSync checkpointRead checkpointWrite selectionCheckpointRead worker-serialization worker-encoding worker-compression worker-crc32 worker-zipAssembly').split(' '));
+  const metricNames = new Set(('nativePacingRequested nativePacingActual nativePacingInterrupted speedBridgeRoundTrip speedBridgeTimingReceived speedBridgeTimingUnavailable speedNativeFetchBody speedNativeDecode speedBridgeHandler speedBridgeNonFetchWall speedResponseSerialize speedResponseParse speedNativeRequests speedAccountRequests speedListAttempts speedListAccepted speedHistoryAttempts speedHistoryAccepted speedHistoryRetries discoveryRetries discoveryGlobalRequests discoveryPerBotRequests discovery serialization compression encoding crc32 zipAssembly cancelDispatchSync downloadDispatchSync downloadVerificationWait checkpointDispatchSync checkpointRead checkpointWrite selectionCheckpointRead worker-serialization worker-encoding worker-compression worker-crc32 worker-zipAssembly speedRetrievalLoopWall speedHistoryNativeFetchBody speedHistoryNativeSlow1s speedHistoryNativeSlow5s speedHistoryBridgeRoundTrip speedHistoryBridgeNonFetchWall speedHistoryPagePacingRequested speedHistoryPagePacingActual speedHistoryRetryPacingRequested speedHistoryRetryPacingActual speedHistoryGapPacingRequested speedHistoryGapPacingActual speedHistoryPostReadWork speedHistoryEndEmpty speedHistoryEndShort speedHistoryEndRoot speedHistoryCountDiscrepancies zipBuildAndDownloadTotal zipAssemblyTotal downloadVerification historicalCharacterRetentionFailed').split(' '));
   const scopes = ['startup','discovery','retrieval','archive'];
   const supportedMetrics=[...metricNames,...scopes.flatMap(s=>[...metricNames].map(k=>s+'.'+k))];
   const speedEvents = new Set(['speed-run-configuration','speed-resume','speed-discovery-complete','speed-history-expanded-page','speed-history-failure','speed-discovery-request-failure','speed-cancel-requested','speed-part-verified','speed-resource-cleanup','speed-terminal-completion']);
@@ -25,10 +25,17 @@ const SCI_DIAG = (() => {
     if(p.retainedHistoryCountScope==='processed-prefix-only') out.retainedHistoryCountScope=p.retainedHistoryCountScope;
     if(['messages-array','top-level-array','nested-messages-array','unknown','invalid-json','null','non-object','messages-missing','messages-null','messages-not-array'].includes(p.observedStructure))out.observedStructure=p.observedStructure;
     if(['authentication','rate-limit','history-unavailable','temporary-http','network-error','timeout','bridge-timeout','reader-busy','response-unavailable','malformed-json','unexpected-structure','page-too-large','empty-first-page','pagination-stalled','invalid-message','conflicting-message','incomplete-history','page-limit','native-read-failure','unclassified','account-changed','session-changed','response-too-large','http'].includes(p.failureClass))out.failureClass=p.failureClass;
+    for(const k of ['messagesRead','memoriesRead','selected','historicalRetentionFailures','linkedLorebookCacheSize'])if(Number.isSafeInteger(p[k])&&p[k]>=0)out[k]=p[k];
+    for(const k of ['databaseReleased','verifyAll'])if(typeof p[k]==='boolean')out[k]=p[k];
+    if(['normal','speed'].includes(p.mode))out.mode=p.mode;
+    if(['reuse','retry-failed','refresh'].includes(p.characterMode))out.characterMode=p.characterMode;
+    if(['terminal-completion','size-limit','entry-limit','partial-history-failure','partial-memory-failure','unspecified','legacy-unknown'].includes(p.finalizationReason))out.finalizationReason=p.finalizationReason;
     Object.assign(out,snapshot(p));
     for(const k of ['before','after'])if(p[k]&&typeof p[k]==='object')out[k]=snapshot(p[k]);
     return out;
   }
+  const criticalNormalEvents=new Set(['normal-part-verified','normal-resource-cleanup','normal-terminal-completion']);
+  function isCriticalNormal(e){return e?.type==='qol'&&e.feature==='research-export'&&criticalNormalEvents.has(e.subtype);}
   const criticalSpeedEvents=new Set(['speed-part-verified','speed-resource-cleanup','speed-terminal-completion']);
   function isCriticalSpeed(e){return e?.type==='qol'&&e.feature==='research-export'&&criticalSpeedEvents.has(e.subtype);}
   // The producer assigns sequence on delivery, not occurrence. Original event
@@ -38,9 +45,9 @@ const SCI_DIAG = (() => {
     const s=e?.traceSessionId||e?.qolSessionId;
     return typeof s==='string'&&s&&!/^\[REDACTED\]/i.test(s)?'legacy:'+s:null;
   }
-  function criticalSpeedEvidence(events,compact){
+  function criticalSpeedEvidence(events,compact,predicate=isCriticalSpeed){
     const unique=new Map(),conflicts=new Set(),legacy=[],conflictingRows=[];let duplicates=0,unscoped=0;
-    for(const e of events){if(!isCriticalSpeed(e))continue;
+    for(const e of events){if(!predicate(e))continue;
       const session=traceGroup(e);
       const row={e,p:compact(e)};
       if(!e.pageId||!ts(e)){unscoped++;continue;}
@@ -279,5 +286,5 @@ const SCI_DIAG = (() => {
     const summaries=featureEvidence(events.filter(e=>e.feature==='exact-message-counts')).features.find(f=>f.feature==='exact-message-counts');
     return {detailed,aggregated,aggregateMarkers,failed,unknown,timedRequests,totalMs:timedRequests?totalMs:null,meanMs:timedRequests?totalMs/timedRequests:null,maxMs,ratingSummaries:summaries?.observed??0,latestRatingSummary:summaries?.recent.at(-1)??null,note:'Retained QoL background lookup observations, not unique global requests. HTTP success does not establish a usable rating. No rating values, bot IDs or response bodies collected. Missing summaries mean rating availability and response size are unknown.'};
   }
-  return {compactResearch,enrichResearch,quotaHistory,generationLifecycle,counterRecovery,compactFeature,featureEvidence,isCriticalSpeed,criticalSpeedEvidence,criticalDelivery,compactLookupNetwork,lookupEvidence,traceGroup,featureCompatibility,compatibilityReport};
+  return {compactResearch,enrichResearch,quotaHistory,generationLifecycle,counterRecovery,compactFeature,featureEvidence,isCriticalSpeed,isCriticalNormal,criticalSpeedEvidence,criticalDelivery,compactLookupNetwork,lookupEvidence,traceGroup,featureCompatibility,compatibilityReport};
 })();
