@@ -8,9 +8,12 @@ const SECRET_KEY_RE = /(authorization|cookie|set-cookie|password|passwd|secret|a
 function isSecretKey(k) {
   // These exact, Inspector-generated report fields contain only bounded counts,
   // timestamps and route categories — not session IDs, credentials or cookies.
-  if (k === 'pageStartupSessions' || k === 'pageSessionComparison' || /^(?:typesenseSearchKey|x-typesense-api-key)$/i.test(String(k || ''))) return false;
+  if (k === 'pageStartupSessions' || k === 'pageSessionComparison') return false;
+  if (/^(?:typesenseSearchKey|x-typesense-api-key)$/i.test(String(k || ''))) return true;
   return k !== 'authInvalidToken' && (SECRET_KEY_RE.test(k) || isPrivateIdentifierKey(k));
 }
+function isSearchCredentialKey(k){return /^(?:typesenseSearchKey|x-typesense-api-key)$/i.test(String(k||''));}
+function safeDiagnosticSignals(signals){return Array.isArray(signals)?signals.filter(x=>!/(?:^|[.\[]) *(?:typesenseSearchKey|x-typesense-api-key)(?:$|[.\]])/i.test(String(x?.path||''))):[];}
 const PSID_VALUE_RE = /\b(psid)([:=])([A-Za-z0-9_-]{8,})/gi;
 const SECRET_VALUE_RE = /(Bearer\s+[A-Za-z0-9._~+/=-]{10,}|\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\b|(^|[?&])(refresh_token|access_token|id_token|token|password|client_secret|session|jwt|api_key|apikey|frontend_sign|p?_?psid)=([^&#]*))/gi;
 
@@ -1232,6 +1235,7 @@ function decorateCompactProjection(e, out) {
   const interaction = compactInteractionState(e.interaction);
   const attribution = compactAttribution(e.attribution);
   const qi = normalizedQolIdentity(e);
+  if(e.type==='qol'&&e.subtype==='storage')out.storageForwardingTabEvidence=SCI_REPORT.storageForwardingScope(e);
   if (interaction) out.interaction = interaction;
   if (attribution) out.attribution = attribution;
   if (qi.version || qi.build || qi.revision || qi.protocol) out.qolIdentity = { version:qi.version, build:qi.build, revision:qi.revision, protocol:qi.protocol };
@@ -1404,6 +1408,7 @@ function compactVersionProjection(e) {
     payload:e.subtype === 'trace-aggregate' ? compactQolAggregatePayload(e.payload) : compactQolOptionsPayload(e) ?? (e.payload && typeof e.payload==='object' ? {
       qolVersion:e.payload.qolVersion, protocolVersion:e.payload.protocolVersion, reason:e.payload.reason, traceLevel:e.payload.traceLevel,
       endpoint:e.payload.endpoint, requestedUrl:e.payload.requestedUrl, durationMs:e.payload.durationMs, status:e.payload.status, ok:e.payload.ok,
+      ...(e.subtype==='storage'&&e.payload.phase==='browser-callback-wait'?{phase:'browser-callback-wait'}:{}),
       outcome:e.payload.outcome, counts:e.payload.counts, probeStatus:e.payload.probeStatus, count:e.payload.count, added:e.payload.added, removed:e.payload.removed, updated:e.payload.updated, changed:e.payload.changed, baseline:e.payload.baseline, httpStatus:e.payload.httpStatus, key:e.payload.key, storageKey:e.payload.storageKey, backend:e.payload.backend,
       approxBytes:e.payload.approxBytes, records:e.payload.records, workerType:e.payload.workerType, origin:e.payload.origin, backgroundTs:e.payload.backgroundTs,
       // QoL v0.2.62 reports bookmark-star lifecycle counts without message text or IDs.
@@ -1419,29 +1424,29 @@ function compactVersionProjection(e) {
       ...(/^(?:chat-export|chat-export-job|chat-export-manager)$/.test(e.feature||'') ? Object.fromEntries(['pages','expectedCount','rawUniqueCount','duplicateRawRows','missingRawIds','filteredCount','elapsedMs','requestMs','networkMs','retries','authRefreshes','checkpointMs','reusedMessages','newMessages','compressionMs','serializationMs'].filter(k=>typeof e.payload[k]==='number'&&Number.isFinite(e.payload[k])&&e.payload[k]>=0).map(k=>[k,e.payload[k]])) : {})
     } : undefined)
   });
-  if (e.type === 'lifecycle' && e.subtype === 'page-start') return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, inspectorVersion:e.inspectorVersion, wasDiscarded:e.wasDiscarded===true, href:e.href, pageUrl:e.pageUrl || e.url };
+  if (e.type === 'lifecycle' && e.subtype === 'page-start') return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, inspectorVersion:e.inspectorVersion, wasDiscarded:e.wasDiscarded===true, href:e.href, pageUrl:e.pageUrl || e.url });
   if (e.type === 'lifecycle' && e.subtype === 'route-change') return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.to || e.url, from:e.from, to:e.to };
   if (e.type === 'lifecycle' && e.subtype === 'visibility-change') return {type:e.type,subtype:e.subtype,ts:e.ts,pageId:e.pageId,tabId:e.tabId,visibilityState:e.visibilityState || e.interaction?.visibilityState,pageUrl:e.pageUrl||e.url};
-  if (e.type === 'lifecycle' && /^(page-show|page-hide|page-freeze|page-resume)$/.test(e.subtype || '')) return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, persisted:e.persisted===true };
+  if (e.type === 'lifecycle' && /^(page-show|page-hide|page-freeze|page-resume)$/.test(e.subtype || '')) return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, persisted:e.persisted===true });
   if (e.type === 'performance' && e.subtype === 'page-pressure') return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.url, reason:e.reason, inspectorSelfSample:SCI_REPORT.selfSample(e.inspectorSelfSample), generationResearch:SCIGenerationResearch.project(e.generationResearch), pressureSampleMode:e.pressureSampleMode, pressureSamplerVersion:e.pressureSamplerVersion, pressureCacheDecision:e.pressureCacheDecision, cachedMeasurementAgeMs:e.cachedMeasurementAgeMs, relatedRequestId:e.relatedRequestId, generationResponseTs:e.generationResponseTs, backendDurationMs:e.backendDurationMs, actualDelayMs:e.actualDelayMs, coalescedGenerations:e.coalescedGenerations, spikeId:e.spikeId, domElements:e.domElements, mountedMessages:e.mountedMessages, mountedMessageKind:e.mountedMessageKind, jsHeapUsedBytes:e.jsHeapUsedBytes, jsHeapTotalBytes:e.jsHeapTotalBytes, resourceEntries:e.resourceEntries, resourceTimingCapacityHint:e.resourceTimingCapacityHint });
   if (e.type === 'performance' && e.subtype === 'resource-timing-buffer-full') return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.url, configuredSize:e.configuredSize, resourceEntries:e.resourceEntries, clearAttempted:e.clearAttempted, cleared:e.cleared, clearError:e.clearError, occurrence:e.occurrence, suppressedSinceLast:e.suppressedSinceLast };
-  if (e.type === 'dom' && e.subtype === 'mutation-batch') return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.url, stats:{ totalMutations:e.stats?.totalMutations||0, qolRelated:e.stats?.qolRelated||0, qolOwned:e.stats?.qolOwned||0, noOp:e.stats?.noOp||0, researchStatusMutations:e.stats?.researchStatusMutations||0, messageNodesAdded:e.stats?.messageNodesAdded||0, messageNodesRemoved:e.stats?.messageNodesRemoved||0, mountedMessages:e.stats?.mountedMessages, observerCallbacks:e.stats?.observerCallbacks||0, inspectorObserverMs:e.stats?.inspectorObserverMs||0, inspectorObserverWallMs:e.stats?.inspectorObserverWallMs, observerTimingContaminatedCallbacks:e.stats?.observerTimingContaminatedCallbacks||0, observerTimingContaminatedWallMs:e.stats?.observerTimingContaminatedWallMs||0, inspectorFlushMs:e.stats?.inspectorFlushMs||0, largeDomMode:e.stats?.largeDomMode===true, fastModeUsed:e.stats?.fastModeUsed===true, fastModeCallbacks:e.stats?.fastModeCallbacks||0, fastModeMutations:e.stats?.fastModeMutations||0, budgetSkippedMutationRecords:e.stats?.budgetSkippedMutationRecords||0, budgetExceededCallbacks:e.stats?.budgetExceededCallbacks||0, recordLimitCallbacks:e.stats?.recordLimitCallbacks||0, fastModeReasons:(e.stats?.fastModeReasons||[]).slice(0,6), maxObserverCallbackMs:e.stats?.maxObserverCallbackMs||0, observerCallbacksOver16ms:e.stats?.observerCallbacksOver16ms||0, observerCallbacksOver50ms:e.stats?.observerCallbacksOver50ms||0, topPatterns:(e.stats?.topPatterns||[]).slice(0,8) } });
-  if (e.type === 'performance' && (e.subtype === 'long-task' || e.subtype === 'long-animation-frame')) return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, entryStartTs:e.entryStartTs, entryEndTs:e.entryEndTs, startTimeMs:e.startTimeMs, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, durationMs:e.durationMs||0, blockingDurationMs:e.blockingDurationMs||0, researchExport:e.researchExport||null, scripts:e.subtype==='long-animation-frame'?(e.scripts||[]).slice(0,3):undefined, inputCorrelation:e.inputCorrelation||null, qolOperationOverlapAtCapture:e.subtype==='long-task'?hasCaptureTimeQolOverlap(e):undefined, attribution:e.attribution||null, pageUrl:e.pageUrl || e.url, url:e.url || e.pageUrl });
+  if (e.type === 'dom' && e.subtype === 'mutation-batch') return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.url, stats:{ totalMutations:e.stats?.totalMutations||0, qolRelated:e.stats?.qolRelated||0, qolOwned:e.stats?.qolOwned||0, noOp:e.stats?.noOp||0, researchStatusMutations:e.stats?.researchStatusMutations||0, messageNodesAdded:e.stats?.messageNodesAdded||0, messageNodesRemoved:e.stats?.messageNodesRemoved||0, mountedMessages:e.stats?.mountedMessages, observerCallbacks:e.stats?.observerCallbacks, inspectorObserverMs:e.stats?.inspectorObserverMs, inspectorObserverWallMs:e.stats?.inspectorObserverWallMs, observerTimingContaminatedCallbacks:e.stats?.observerTimingContaminatedCallbacks||0, observerTimingContaminatedWallMs:e.stats?.observerTimingContaminatedWallMs, inspectorFlushMs:e.stats?.inspectorFlushMs, largeDomMode:e.stats?.largeDomMode===true, fastModeUsed:e.stats?.fastModeUsed===true, fastModeCallbacks:e.stats?.fastModeCallbacks||0, fastModeMutations:e.stats?.fastModeMutations||0, budgetSkippedMutationRecords:e.stats?.budgetSkippedMutationRecords, budgetExceededCallbacks:e.stats?.budgetExceededCallbacks||0, recordLimitCallbacks:e.stats?.recordLimitCallbacks||0, fastModeReasons:(e.stats?.fastModeReasons||[]).slice(0,6), maxObserverCallbackMs:e.stats?.maxObserverCallbackMs||0, observerCallbacksOver16ms:e.stats?.observerCallbacksOver16ms||0, observerCallbacksOver50ms:e.stats?.observerCallbacksOver50ms||0, topPatterns:(e.stats?.topPatterns||[]).slice(0,8) } });
+  if (e.type === 'performance' && (e.subtype === 'long-task' || e.subtype === 'long-animation-frame')) return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, entryStartTs:e.entryStartTs, entryEndTs:e.entryEndTs, startTimeMs:e.startTimeMs, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, durationMs:e.durationMs||0, blockingDurationMs:e.blockingDurationMs||0, researchExport:e.researchExport||null, scripts:e.subtype==='long-animation-frame'?(e.scripts||[]).slice(0,8):undefined, inputCorrelation:e.inputCorrelation||null, qolOperationOverlapAtCapture:e.subtype==='long-task'?hasCaptureTimeQolOverlap(e):undefined, attribution:e.attribution||null, pageUrl:e.pageUrl || e.url, url:e.url || e.pageUrl });
   if (e.type === 'performance' && (e.subtype === 'generation-response-dom-signal' || e.subtype === 'generation-reply-text-observed' || e.subtype === 'generation-first-message-dom' || e.subtype === 'auto-lag-spike' || e.subtype === 'generation-followup-skipped-late')) return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, pageUrl:e.pageUrl || e.url, relatedRequestId:e.relatedRequestId, generationResponseTs:e.generationResponseTs, latencyMs:e.latencyMs, signalKind:e.signalKind, signalConfidence:e.signalConfidence, renderSignalVersion:e.renderSignalVersion,
     phase:e.phase, textChars:e.textChars, hasLayoutBox:e.hasLayoutBox, exactReplyIdMatched:e.exactReplyIdMatched, observation:e.observation, paintConfirmed:e.paintConfirmed, mountedMessagesAtResponse:e.mountedMessagesAtResponse, mountedMessages:e.mountedMessages, mountedDelta:e.mountedDelta, mountedMessageKind:e.mountedMessageKind, generationContentAdded:e.generationContentAdded===true, matchedReplyId:e.matchedReplyId===true, priorMessageReinserted:e.priorMessageReinserted===true, spikeId:e.spikeId, rollingWindowMs:e.rollingWindowMs, rollingLongTaskMs:e.rollingLongTaskMs, longTaskCount:e.longTaskCount, worstLongTaskMs:e.worstLongTaskMs, reason:e.reason, intendedDelayMs:e.intendedDelayMs, actualDelayMs:e.actualDelayMs, latenessMs:e.latenessMs, coalescedCount:e.coalescedCount });
   if (e.type === 'performance' && e.subtype === 'research-export-phase') return {type:e.type,subtype:e.subtype,ts:e.ts,pageId:e.pageId,pageRole:e.pageRole||null,pageUrl:e.pageUrl||e.url,phase:e.phase,previousPhase:e.previousPhase,observation:e.observation};
-  if (e.type === 'performance' && e.subtype === 'resource') return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, name:e.name, durationMs:e.durationMs||0, transferSize:e.transferSize||0, encodedBodySize:e.encodedBodySize||0, thirdParty:e.thirdParty===true });
+  if (e.type === 'performance' && e.subtype === 'resource') return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, name:e.name, durationMs:e.durationMs||0, transferSize:e.transferSize||0, encodedBodySize:e.encodedBodySize||0, thirdParty:e.thirdParty===true });
   if (e.type === 'performance' && e.subtype === 'resource-summary') return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, host:e.host, endpointGroup:e.endpointGroup, firstAt:e.firstAt, lastAt:e.lastAt, initiatorType:e.initiatorType, requests:e.requests||0, totalDurationMs:e.totalDurationMs||0, maxDurationMs:e.maxDurationMs||0, totalTransferSize:e.totalTransferSize||0 };
   if (e.type === 'performance' && e.subtype === 'worker-resource-summary') return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, pageRole:e.pageRole||null, workerRole:e.workerRole, endpointGroup:e.endpointGroup, initiatorType:e.initiatorType, requests:e.requests||0, totalDurationMs:e.totalDurationMs||0, avgDurationMs:e.avgDurationMs||0, medianDurationMs:e.medianDurationMs||0, p95DurationMs:e.p95DurationMs||0, maxDurationMs:e.maxDurationMs||0, over500ms:e.over500ms||0, over1000ms:e.over1000ms||0, totalTransferSize:e.totalTransferSize||0, firstAt:e.firstAt, lastAt:e.lastAt };
   if (e.type === 'performance' && e.subtype === 'resource-timing-maintenance') return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, configuredSize:e.configuredSize, threshold:e.threshold, proactiveClears:e.proactiveClears||0 };
   if (e.type === 'performance' && e.subtype === 'worker-capture-profile') return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, pageRole:e.pageRole||null, workerRole:e.workerRole, domObserver:e.domObserver, resourceTiming:e.resourceTiming };
   if (e.type === 'performance' && e.subtype === 'generation-dom-match-result') return {type:e.type,subtype:e.subtype,ts:e.ts,pageId:e.pageId,relatedRequestId:e.relatedRequestId,generationResponseTs:e.generationResponseTs,status:e.status,reason:e.reason,hasReplyId:e.hasReplyId===true,exactReplyPresentAtResponse:e.exactReplyPresentAtResponse===true,priorDomMutationCount:e.priorDomMutationCount||0,postResponseMessageMutationCount:e.postResponseMessageMutationCount||0,lateCheck:e.lateCheck===true,coverageLimited:e.coverageLimited===true,signalConfidence:e.signalConfidence};
   if (e.type === 'performance' && e.subtype === 'scroll-performance-window') return {type:e.type,subtype:e.subtype,ts:e.ts,pageId:e.pageId,pageUrl:e.pageUrl||e.url,scrollBurstId:e.scrollBurstId,trigger:e.trigger,durationMs:e.durationMs,scrollEvents:e.scrollEvents,sampledFrames:e.sampledFrames,framesOver50Ms:e.framesOver50Ms,framesOver100Ms:e.framesOver100Ms,worstFrameGapMs:e.worstFrameGapMs,estimatedMissedFrames:e.estimatedMissedFrames,nearbyLongTasks:e.nearbyLongTasks,nearbyLongTaskMs:e.nearbyLongTaskMs,attribution:e.attribution};
-  if (e.type === 'performance' && e.subtype === 'slow-input-event') return {type:e.type,subtype:e.subtype,ts:e.ts,pageId:e.pageId,pageUrl:e.pageUrl||e.url,eventKind:e.eventKind,durationMs:e.durationMs,inputDelayMs:e.inputDelayMs,processingMs:e.processingMs,entryStartTs:e.entryStartTs,attribution:e.attribution};
+  if (e.type === 'performance' && e.subtype === 'slow-input-event') return {type:e.type,subtype:e.subtype,ts:e.ts,pageId:e.pageId,tabId:e.tabId,pageUrl:e.pageUrl||e.url,eventKind:e.eventKind,durationMs:e.durationMs,inputDelayMs:e.inputDelayMs,processingMs:e.processingMs,entryStartTs:e.entryStartTs,attribution:e.attribution};
   if (e.type === 'performance' && (e.subtype === 'qol-trace-link-status' || e.subtype === 'qol-trace-capture-config')) return {type:e.type,subtype:e.subtype,ts:e.ts,pageId:e.pageId,status:e.status,enabled:e.enabled,traceLevel:e.traceLevel,handshakes:e.handshakes,received:e.received,lastTraceAgeMs:e.lastTraceAgeMs,handshakeResponses:e.handshakeResponses,qolIdentity:e.qolIdentity,reason:e.reason};
-  if (e.type === 'performance' && e.subtype === 'inspector-self-throttle') return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, reason:e.reason, durationMs:e.durationMs||0, queuedEvents:e.queuedEvents||0, eventsThisSecond:e.eventsThisSecond||0, observerWallMs:e.observerWallMs||0, mutationRecords:e.mutationRecords||0 };
+  if (e.type === 'performance' && e.subtype === 'inspector-self-throttle') return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, reason:e.reason, durationMs:e.durationMs||0, queuedEvents:e.queuedEvents||0, eventsThisSecond:e.eventsThisSecond||0, observerWallMs:e.observerWallMs||0, mutationRecords:e.mutationRecords||0 };
   if (e.type === 'lifecycle' && /^(network-offline|network-online)$/.test(e.subtype || '')) return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageUrl:e.pageUrl||e.url };
-  if (e.type === 'storage') return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, key:e.key, storage:e.storage,
+  if (e.type === 'storage') return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, key:e.key, storage:e.storage,
     writes:e.writes, suppressedWrites:e.suppressedWrites, removals:e.removals, uniqueKeys:e.uniqueKeys,
     firstAt:e.firstAt, lastAt:e.lastAt, windowMs:e.windowMs, maxValueLength:e.maxValueLength,
     valueLength:e.valueLength, lastValueLength:e.lastValueLength };
@@ -1457,7 +1462,7 @@ function compactVersionProjection(e) {
     firstAt:e.firstAt, lastAt:e.lastAt, recording:e.recording, counterEvidence:e.counterEvidence
   });
   if (e.type === 'network' && (/(?:request|response|error|incomplete)$/.test(e.subtype || '') || e.requestCombined === true)) {
-    const out = decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, responseReceivedAt:e.responseReceivedAt, requestStartedAt:e.requestStartedAt, requestCombined:e.requestCombined===true, requestId:e.requestId, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl, url:e.url, finalUrl:e.finalUrl, requestedUrl:e.requestedUrl, method:e.method, status:e.status, durationMs:e.durationMs||0, responseChars:e.responseChars||0, contentLength:e.contentLength??null, responseFingerprint:e.responseFingerprint, requestFingerprint:e.requestFingerprint, errorCode:e.errorCode, dailyCapEvidence:isKnownDailyMessageLimitEvent(e), authInvalidToken:e.authInvalidToken===true, statusZeroHint:e.statusZeroHint, browserObserver:e.browserObserver===true, eventName:e.subtype==='browser-character-rating-response'?e.eventName:undefined, botId:e.subtype==='browser-character-rating-response'?e.botId:undefined, rating:e.subtype==='browser-character-rating-response'?e.rating:undefined, initiator:e.initiator, networkMeta:e.networkMeta, signals:(e.signals||[]).slice(0,30) });
+    const out = decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, responseReceivedAt:e.responseReceivedAt, terminalObservedAt:e.terminalObservedAt, requestStartedAt:e.requestStartedAt, incompleteObservedAt:e.incompleteObservedAt, incompleteReason:e.incompleteReason, pagehideObservedAt:e.pagehideObservedAt, pagehidePersisted:e.pagehidePersisted, documentDepartureAt:e.documentDepartureAt, requestCombined:e.requestCombined===true, requestId:e.requestId, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl, url:e.url, finalUrl:e.finalUrl, requestedUrl:e.requestedUrl, method:e.method, status:e.status, durationMs:e.durationMs||0, responseChars:e.responseChars||0, contentLength:e.contentLength??null, responseFingerprint:e.responseFingerprint, requestFingerprint:e.requestFingerprint, errorCode:e.errorCode, dailyCapEvidence:isKnownDailyMessageLimitEvent(e), authInvalidToken:e.authInvalidToken===true, statusZeroHint:e.statusZeroHint, browserObserver:e.browserObserver===true, eventName:e.subtype==='browser-character-rating-response'?e.eventName:undefined, botId:e.subtype==='browser-character-rating-response'?e.botId:undefined, rating:e.subtype==='browser-character-rating-response'?e.rating:undefined, initiator:e.initiator, networkMeta:e.networkMeta, signals:safeDiagnosticSignals(e.signals).slice(0,30) });
     const label = endpointLabel(e);
     const loreWitness=SCI_LORE.nativeLorebookWitness(e);if(loreWitness)out.nativeLorebookEvidence=loreWitness;
     const historical=SCIHistoricalModels.project(e,true);if(historical)out.historicalModelEvidence=historical;
@@ -1485,7 +1490,8 @@ function compactVersionProjection(e) {
 // cursor transaction. New writes/pruning cannot cause mismatched export scopes.
 async function readExportSnapshot(db, button, pseudonymize) {
   const projected=[], eventParts=[];
-  let firstTs=null,lastTs=null,scanned=0;
+  let firstTs=null,lastTs=null,scanned=0,projectionMs=0,sanitizeSerializeMs=0;
+  const started=performance.now();
   await new Promise((resolve,reject)=>{
     const tx=db.transaction(STORE,'readonly');
     const store=tx.objectStore(STORE);
@@ -1498,8 +1504,9 @@ async function readExportSnapshot(db, button, pseudonymize) {
         if(!cursor)return;
         const e=cursor.value||{};
         if(Number.isFinite(e.ts)){firstTs=firstTs==null?e.ts:Math.min(firstTs,e.ts);lastTs=lastTs==null?e.ts:Math.max(lastTs,e.ts);}
-        const p=compactVersionProjection(e);if(p)projected.push(p);
-        const json=JSON.stringify(pseudonymize(sanitizeEventForExport(e)));
+        const t=performance.now();const p=compactVersionProjection(e);if(p)projected.push(p);
+        const u=performance.now();projectionMs+=u-t;
+        const json=JSON.stringify(pseudonymize(sanitizeEventForExport(e)));sanitizeSerializeMs+=performance.now()-u;
         eventParts.push(scanned?',':'',json);
         scanned++;
         if(button&&scanned%500===0)button.textContent=`Reading ${scanned.toLocaleString()} events…`;
@@ -1511,7 +1518,7 @@ async function readExportSnapshot(db, button, pseudonymize) {
     tx.onerror=()=>reject(cursorError||tx.error||new Error('Inspector export transaction failed.'));
     tx.onabort=()=>reject(cursorError||tx.error||new Error('Inspector export transaction aborted.'));
   });
-  return {projected,eventParts,firstTs,lastTs,scanned};
+  return {projected,eventParts,firstTs,lastTs,scanned,timing:{cursorWallMs:performance.now()-started,projectionMs,sanitizeSerializeMs}};
 }
 
 function summarizeExportSnapshot({projected,firstTs,lastTs,scanned:total,retentionLimit=null}) {
@@ -1935,6 +1942,7 @@ function buildCounterDriverDiagnostics(events) {
   const laterConfirmedTimeouts=timeoutMarkers.filter(e=>(confirmationByNumber.get(Number(e.driverNumber))||0)>eventTs(e)).length;
   return {
     recoveryTiming:SCI_DIAG.counterRecovery(logical,events),
+    performanceCoordination:SCI_COUNTER_PERF.report(events,logical),
     responseTimeouts:timeoutMarkers.length, laterConfirmedTimeouts, timeoutWithoutLaterConfirmation:timeoutMarkers.length-laterConfirmedTimeouts,
     confirmationHttpDifference:confirms.length?new Set(confirmNums).size-observedChat200:null,
     confirmationHttpNote:'Driver-confirmed unique numbers and captured HTTP successes are independent coverage measurements, not an exact per-request reconciliation. A later confirmation is not proof that a new generation was sent.',
@@ -4308,6 +4316,7 @@ function buildSummary(events, captureBounds = null) {
     inspectorSelfPerformance: SCI_REPORT.selfPerformance(events,captureHealth),
     generationResearch: SCIGenerationResearch.report(events),
     historicalModelResearch: SCIHistoricalReport.report(events),
+    cumulativeWorkload: SCI_REPORT.workload(events),
     diagnosticProtocolCompatibility: SCI_DIAG.compatibilityReport(events),
     attributionCounts,
     qolTelemetry: {
@@ -4435,7 +4444,7 @@ function renderOverview() {
   if(s.lorebookImportResearch?.paginationResearch?.readsWithEntryArrays){const p=s.lorebookImportResearch.paginationResearch,b=p.largestCompleteSequences[0];extra.push(`<div><strong>Lorebook pagination:</strong> ${p.entryCursorReads} entry-cursor reads · ${p.completeObservedSequences} candidate sequences with complete observed ID coverage${b?` · largest ${b.uniqueEntries}/${b.expectedEntries} entries`:''} · ${p.rapidIdenticalHeadPairs} rapid repeated heads. <em>Does not verify saved backup or exact cursor values.</em></div>`);}
   if(s.lorebookImportResearch?.successfulCreates){const l=s.lorebookImportResearch;extra.push(`<div><strong>Lorebook import research:</strong> ${l.successfulCreates} successful create response(s) · ${l.gapCount} gaps ≥30s · ${Math.round(l.gapTotalMs/1000)}s in those gaps. <em>Visibility and reload correlations are not evidence of automatic resume.</em></div>`);}
   if(s.chatExportResearch?.historyResponses || s.chatExportResearch?.resourceOnlyObservations || s.chatExportResearch?.reportedOperations?.length){const x=s.chatExportResearch;extra.push(`<div><strong>Chat export research:</strong> ${x.historyResponses} history response(s) · ${x.resourceOnlyObservations} additional resource-only observation(s) · ${x.reportedOperations.length} reported export operation(s). <em>History traffic may be native; only explicit markers establish export outcomes.</em></div>`);}
-  if(s.historicalModelResearch){const h=s.historicalModelResearch;extra.push(`<div><strong>Historical generation model research:</strong> history pages with pre-projection evidence ${h.historyResponsesWithWitness}/${h.historyResponses} · inspected bot rows ${h.botRows} · unique identified bot messages ${h.uniqueBotMessages} · candidate-bearing bot rows ${h.historyCandidateValueRows} · alternative rows ${h.alternativeBotRows} · 90+ day row observations ${h.ageBuckets.days90To364+h.ageBuckets.days365Plus} · generation engine ground truth ${h.generationMessagesWithEngine} · later exact-ID matches ${h.matchedLaterHistoryMessages} · engine agreement ${h.matchedEngineAgreement} · conflict ${h.matchedEngineConflict} · no recognized historical engine ${h.matchedNoRecognizedHistoricalEngine} · unknown/withheld ${h.matchedEngineUnknownOrWithheld} · truncated pages ${h.truncatedPages}. <em>Legacy filtered pages are not evidence of missing fields. Candidate coverage is not exhaustive.</em></div>`);}
+  if(s.historicalModelResearch){const h=s.historicalModelResearch;extra.push(`<div><strong>Historical generation model research:</strong> history pages with pre-projection evidence ${h.historyResponsesWithWitness}/${h.historyResponses} · inspected bot rows ${h.botRows} · unique identified bot messages ${h.uniqueBotMessages} · candidate-bearing bot rows ${h.historyCandidateValueRows} · alternative rows ${h.alternativeBotRows} · 90+ day row observations ${h.ageBuckets.days90To364+h.ageBuckets.days365Plus} · generation engine ground truth ${h.generationMessagesWithEngine} · recovered withheld witnesses ${h.generationMessagesRecoveredFromWithheldWitness} · later exact-ID matches ${h.matchedLaterHistoryMessages} · engine agreement ${h.matchedEngineAgreement} · conflict ${h.matchedEngineConflict} · no recognized historical engine ${h.matchedNoRecognizedHistoricalEngine} · unknown/withheld ${h.matchedEngineUnknownOrWithheld} · truncated pages ${h.truncatedPages}. <em>Legacy filtered pages are not evidence of missing fields. Candidate coverage is not exhaustive.</em></div>`);}
   if(s.generationResearch){const g=s.generationResearch,m=g.metadataStorage,c=g.context,h=g.story;extra.push(`<div><strong>Generation research:</strong> metadata storage markers ${m.observedMarkers??'unknown'} · timed ${m.timedMarkers??'unknown'} · mean ${m.meanWallMs==null?'unknown':Math.round(m.meanWallMs*10)/10+'ms'} · native displayed capacity ${c.latestNativeCapacity?.tokens??'unknown'} · QoL estimate samples ${c.qolEstimateSamples} · reported prompt + reserve samples ${c.qolPromptSamples} · Story Clock ${h.clockSamples} · Story Moments ${h.momentSamples}. <em>Retained observations only; capacity is not context allocation and mounted journals are not full history.</em></div>`);}
   if(s.nativeLorebookResearch?.observed){const l=s.nativeLorebookResearch;extra.push(`<div><strong>Native Lorebook research:</strong> ${l.inventory.distinctObservedEntries} observed entries in ${l.inventory.books} books · ${l.attachments.successfulResponses} successful Persona attach responses · ${l.generation.priorPersonaAttachResponse} generation responses with prior Persona attachment evidence · ${l.chatbot?.observedResponses??0} Chatbot detail observations · ${l.attachments.shapeWitnesses??0} Persona schema witnesses. <em>Native activation, effective attachments and token allocation remain unknown.</em></div>`);}
   if(s.lorebookOperations?.observedRequests){
@@ -4511,6 +4520,11 @@ function renderOverview() {
     const p=s.pageStartupSessions;
     extra.push(`<div><strong>Page-start sessions:</strong> ${p.multiStartSessions} cluster(s) with multiple starts · ${p.top[0]?.pageStarts || 0} starts in the busiest 90-second-separated cluster · ${p.top[0]?.distinctTabs || 0} distinct tab(s) · ${p.clonePageStarts} Lorebook clone-marker start(s). <em>Multiple tabs and intentional cloning are not automatically reload loops.</em></div>`);
   }
+  if(s.cumulativeWorkload){
+    const w=s.cumulativeWorkload,b=w.startupBursts.top[0],c=w.storageCallbacks,i=w.inputOverlap;
+    extra.push(`<div><strong>Cumulative browser workload:</strong> ${w.startupBursts.count} startup burst(s) (≥3 distinct tabs within 5s)${b?` · busiest ${b.distinctStartingTabs} tabs / ${b.startingDocuments} documents at ${esc(new Date(b.startTs).toISOString())} · next 30s accumulated Long Tasks ${b.longTaskMs.toFixed(1)}ms across observed documents, union ${b.longTaskUnionMs.toFixed(1)}ms`:''} · storage callback-wait samples ${c.observations}, peak overlapping forwarding tabs ${c.peakOverlappingForwardingTabs??'?'} · slow input waits with overlapping Long Tasks: same document ${i.sameDocument}, other tab ${i.otherTab} / ${i.measured}. <em>Temporal overlap is not causal attribution, and summed renderer durations are not browser CPU or freeze duration.</em></div>`);
+    const o=w.observerByWorkload.slice(0,4);if(o.length)extra.push(`<div><strong>Inspector observer workload:</strong> ${o.map(r=>`${esc(r.workload)} / ${esc(r.visibility)}: ${r.callbacks??'?'} callbacks, ${r.wallMs==null?'?':r.wallMs.toFixed(1)}ms wall`).join(' · ')}. <em>Visibility is at observation/flush time, not every callback.</em></div>`);
+  }
   if(s.captureHealth?.observerBudgetSkippedMutationRecords) {
     const h=s.captureHealth;
     extra.push(`<div><strong>DOM sampling gaps:</strong> ${h.observerBudgetSkippedMutationRecords} mutation record(s) skipped to keep Inspector responsive; ${h.observerBudgetExceededCallbacks} callback(s) hit the time budget and ${h.observerRecordLimitCallbacks} hit the record limit. <em>DOM totals describe processed records only; browser Long Tasks and network timing continue independently.</em></div>`);
@@ -4539,6 +4553,11 @@ function renderOverview() {
     extra.push(`<div><strong>Counter Driver evidence gap:</strong> ${d.observedChat200.toLocaleString()} successful native chat POST response(s) and ${d.observedChat429} chat 429 response(s) were observed, but no Counter Driver state-transition markers arrived${close}. <em>This does not establish that Counter initiated these requests, nor confirm numbered progress, cooldowns or retries. If this was a Counter run, check that Driver telemetry is enabled and emitted while Inspector is recording.</em></div>`);
   }
   if(s.counterDriver?.responseTimeouts){const d=s.counterDriver;extra.push(`<div><strong>Counter timeout recovery:</strong> ${d.responseTimeouts} timeout marker(s) · ${d.laterConfirmedTimeouts} with later same-number confirmation in this capture · ${d.timeoutWithoutLaterConfirmation} without. <em>${esc(d.confirmationHttpNote)}</em></div>`);}
+  if(s.counterDriver?.performanceCoordination){
+    const p=s.counterDriver.performanceCoordination,m=p.maintenance,c=p.continuity;
+    if(p.driverDocuments)extra.push(`<div><strong>Counter performance:</strong> ${p.driverDocuments} marked document(s) · ${p.performance.longTasks} Long Tasks · ${p.longTaskMsPerRetainedDocumentMinute??'?'} ms / retained document-minute · ${p.longTaskMsPerConfirmedDocumentNumber??'?'} ms / confirmed document-number. Reload dispatch markers ${m.requests}; observed same-tab navigation ${m.navigationObserved}; ready ${m.completed}; ambiguous ${m.ambiguous}; navigation not observed ${m.unobserved}. <em>Retained spans and confirmation observations are not complete runtime or generation coverage.</em></div>`);
+    if(c.incompleteObservations)extra.push(`<div><strong>Network continuity:</strong> ${c.incompleteObservations} incomplete request observation(s) · explicit interruption times ${c.explicitInterruptionObservation} · later exact terminal observations ${c.withLaterTerminal} · incomplete identities without terminal ${c.withoutTerminal}. <em>Incomplete records are not HTTP results.</em></div>`);
+  }
   if (s.counterDriver?.logicalEvents) {
     const d=s.counterDriver;
     const retryText=d.retriedNumbers?.length?` · ${d.retriedNumbers.length} number(s) retried`:'';
@@ -4834,14 +4853,17 @@ async function getLocalEventById(id) {
   } finally { db.close(); }
 }
 
+let viewerRefreshBusy=false, viewerExportBusy=false,viewerClearBusy=false;
 async function refresh(force = false) {
+  if(viewerRefreshBusy||viewerExportBusy||viewerClearBusy)return;
+  viewerRefreshBusy=true;let db=null;
   const box = $('#events');
   try {
-    const db = await openLocalDb();
+    db = await openLocalDb();
     const total = await getLocalEventCount(db);
-    if (!force && allEvents.length && total === storedTotal) { db.close(); return; }
+    if (!force && allEvents.length && total === storedTotal) { return; }
     const events = await getLatestLocalEvents(db, UI_EVENT_LIMIT);
-    db.close();
+    db.close();db=null;
     allEvents = events;
     storedTotal = total;
     renderOverview();
@@ -4863,7 +4885,7 @@ async function refresh(force = false) {
       box.appendChild(empty);
     }
     $('#count').textContent = 'UI load error';
-  }
+  } finally {if(db)try{db.close();}catch(_){}viewerRefreshBusy=false;}
 }
 
 function exportFingerprintText(text) {
@@ -4920,7 +4942,8 @@ function sanitizeForExport(value, depth = 0, parentKey = "") {
   if (Array.isArray(value)) return value.map(v => sanitizeForExport(v, depth + 1, parentKey));
   if (typeof value === 'object') {
     const out = {};
-    for (const [k,v] of Object.entries(value)) if(!/sct_install_[A-Za-z0-9_-]{43}/.test(k)) out[k] = parentKey === 'pageStartupSessions' && k === 'sessions' && typeof v === 'number' ? v : isSecretKey(k) ? '[REDACTED]' : (/^(?:locationHash|urlHash|fragment)$/i.test(k) || (k==='hash' && typeof v==='string' && v.startsWith('#'))) ? '[REDACTED_FRAGMENT]' : /^(?:search|queryString)$/i.test(k) && typeof v === 'string' ? inspectorSafeUrl(v) : sanitizeForExport(v, depth + 1, k);
+    const credentialPair=isSearchCredentialKey(value.key)||isSearchCredentialKey(value.name)||/(?:^|[.\[]) *(?:typesenseSearchKey|x-typesense-api-key)(?:$|[.\]])/i.test(String(value.path||''));
+    for (const [k,v] of Object.entries(value)) if(!/sct_install_[A-Za-z0-9_-]{43}/.test(k)) out[k] = credentialPair && k==='value' ? '[REDACTED]' : parentKey === 'pageStartupSessions' && k === 'sessions' && typeof v === 'number' ? v : isSecretKey(k) ? '[REDACTED]' : (/^(?:locationHash|urlHash|fragment)$/i.test(k) || (k==='hash' && typeof v==='string' && v.startsWith('#'))) ? '[REDACTED_FRAGMENT]' : /^(?:search|queryString)$/i.test(k) && typeof v === 'string' ? inspectorSafeUrl(v) : sanitizeForExport(v, depth + 1, k);
     return out;
   }
   return String(value);
@@ -5206,6 +5229,7 @@ function sanitizeNetworkPayloadForExport(value,{url,role,status}){
 function applyNetworkExportPrivacy(event){
   if(!event||event.type!=='network')return event;
   const safe={...event},url=exportLorebookUrl(safe),subtype=String(safe.subtype||'');
+  if(Array.isArray(safe.signals))safe.signals=safeDiagnosticSignals(safe.signals);
   if(safe.historicalModelEvidence!==undefined){const w=SCIHistoricalModels.project(safe,true);if(w)safe.historicalModelEvidence=w;else delete safe.historicalModelEvidence;}
   if(safe.nativeLorebookEvidence!==undefined){const witness=SCI_LORE.nativeLorebookWitness(safe);if(witness)safe.nativeLorebookEvidence=witness;else delete safe.nativeLorebookEvidence;}
   if(isLorebookApiExportUrl(url)){
@@ -5298,27 +5322,46 @@ function openLocalDb() {
     req.onerror = () => reject(req.error || new Error('Could not open Inspector database.'));
   });
 }
+let lastExportTiming=null;
+function renderExportTiming(receipt){
+  lastExportTiming=receipt;
+  const panel=$('#exportTiming'),save=$('#exportTimingSave');
+  if(panel)panel.textContent=JSON.stringify(receipt,null,2);
+  if(save)save.disabled=false;
+}
 async function exportJson() {
+  if(viewerExportBusy||viewerRefreshBusy||viewerClearBusy){if(viewerRefreshBusy)$('#count').textContent='Viewer refresh in progress; retry export when ready.';return;}
+  viewerExportBusy=true;
+  const started=performance.now(),receipt={schemaVersion:1,startedAt:new Date().toISOString(),outcome:'started'};
   const button = $('#export');
   const original = button.textContent;
-  button.disabled = true;
+  button.disabled = true;$('#refresh').disabled=true;$('#clear').disabled=true;
   let db=null;
   try {
-    db = await openLocalDb();
-    const version = chrome.runtime.getManifest().version;
+    db = await openLocalDb();receipt.openDbWallMs=performance.now()-started;
+    const version = chrome.runtime.getManifest().version;receipt.inspectorVersion=version;
     const shareSafe = $('#shareSafeExport')?.checked === true;
+    receipt.pseudonymized=shareSafe;
     const pseudonymize = shareSafe ? makeShareSafePseudonymizer() : x => x;
     const recentSample=allEvents.slice();
     button.textContent='Reading retained events…';
     const snapshot=await readExportSnapshot(db,button,pseudonymize);
+    Object.assign(receipt,snapshot.timing,{retainedEvents:snapshot.scanned});
     db.close(); db=null;
     const total=snapshot.scanned;
     button.textContent='Summarizing diagnostics…';
-    let retentionLimit=null;
+    let retentionLimit=null;const settingsStart=performance.now();
     try { retentionLimit=(await msg({type:"SCI_GET_SETTINGS"})).settings?.maxEvents??null; } catch(_) {}
+    receipt.settingsWallMs=performance.now()-settingsStart;
+    // Release the event loop after closing the cursor transaction so the progress
+    // label can paint before expensive local summary construction.
+    await new Promise(resolve=>setTimeout(resolve,0));
+    const summaryStart=performance.now();
     const fullCaptureVersions=sanitizeForExport(summarizeExportSnapshot({...snapshot,retentionLimit}));
     const recentSampleSummary=buildSummary(sanitizeForExport(recentSample),{scope:"ui-sample",retainedEvents:total,retentionLimit});
+    receipt.summaryWallMs=performance.now()-summaryStart;
     const meta = {
+      exportPreparationTiming:{...receipt,outcome:'pre-compression',note:'Wall time; full export timing is available separately in the local viewer.'},
       exportedAt: new Date().toISOString(), extension: 'SpicyChat Inspector', version, shareSafePseudonymized:shareSafe,
       storedEvents: total,
       exportSnapshot:{method:"single-readonly-cursor",retainedEvents:total,serializedEvents:total,scope:"retained records only; not recording completeness"},
@@ -5332,38 +5375,47 @@ async function exportJson() {
       recentSampleSummary,
       fullCaptureVersions
     };
+    const blobStart=performance.now();
     const parts = ['{"meta":', JSON.stringify(pseudonymize(meta)), ',"events":['];
     // Avoid argument-spread limits on large recordings.
     for(const part of snapshot.eventParts)parts.push(part);
     parts.push(']}');
     button.textContent = 'Building file…';
     const rawBlob = new Blob(parts, { type: 'application/json' });
-    let blob = rawBlob;
+    receipt.blobPreparationWallMs=performance.now()-blobStart;receipt.rawBytes=rawBlob.size;
+    let blob = rawBlob;receipt.compressionWallMs=null;
     let ext = '.json';
     if (typeof CompressionStream === 'function') {
       button.textContent = 'Compressing export…';
+      const compressionStart=performance.now();
       const compressed = rawBlob.stream().pipeThrough(new CompressionStream('gzip'));
-      blob = await new Response(compressed).blob();
+      blob = await new Response(compressed).blob();receipt.compressionWallMs=performance.now()-compressionStart;
       ext = '.json.gz';
     }
     const url = URL.createObjectURL(blob), a = document.createElement('a');
     a.href = url; a.download = `spicychat-inspector-${new Date().toISOString().replace(/[:.]/g,'-')}${ext}`; a.click();
     setTimeout(() => URL.revokeObjectURL(url), 10000);
+    receipt.outcome='download-requested';receipt.outputBytes=blob.size;
   } catch (err) {
+    receipt.outcome='failed';
     console.error('Inspector export failed', err);
     alert(`Export failed: ${err?.message || err}`);
   } finally {
     if(db)try{db.close();}catch(_){}
     button.disabled = false;
-    button.textContent = original;
+    button.textContent = original;$('#refresh').disabled=false;$('#clear').disabled=false;viewerExportBusy=false;
+    receipt.elapsedWallMs=performance.now()-started;receipt.finishedAt=new Date().toISOString();renderExportTiming(receipt);
   }
 }
 
 const versionEl = $('#version'); if (versionEl) versionEl.textContent = `v${chrome.runtime.getManifest().version}`;
 $('#refresh').onclick = () => refresh(true); $('#export').onclick = exportJson;
+$('#exportTimingSave').onclick=()=>{if(!lastExportTiming)return;const u=URL.createObjectURL(new Blob([JSON.stringify(lastExportTiming,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=u;a.download='inspector-export-timing.json';a.click();setTimeout(()=>URL.revokeObjectURL(u),10000);};
 $('#clear').onclick = async () => {
+  if(viewerExportBusy||viewerRefreshBusy||viewerClearBusy)return;
   if (!confirm('Clear all captured inspector events?')) return;
-  await msg({ type: 'SCI_CLEAR_EVENTS' });
+  viewerClearBusy=true;$('#export').disabled=true;$('#refresh').disabled=true;$('#clear').disabled=true;
+  try {await msg({ type: 'SCI_CLEAR_EVENTS' });
   selectedId = null;
   const detail = $('#detail');
   detail.replaceChildren();
@@ -5371,6 +5423,7 @@ $('#clear').onclick = async () => {
   empty.className = 'empty';
   empty.textContent = 'Select an event to inspect it.';
   detail.appendChild(empty);
+  } catch(err){alert(`Clear failed: ${err?.message||err}`);}finally{viewerClearBusy=false;$('#export').disabled=false;$('#refresh').disabled=false;$('#clear').disabled=false;}
   await refresh(true);
 };
 $('#search').oninput = applyFilters; $('#typeFilter').onchange = applyFilters; $('#interestingOnly').onchange = applyFilters;

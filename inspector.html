@@ -9,7 +9,7 @@
 <body class="inspector">
   <header class="topbar">
     <div>
-      <h1>SpicyChat Inspector <small id="version">v0.1.23</small></h1>
+      <h1>SpicyChat Inspector <small id="version">v0.1.26</small></h1>
       <p>Network · State · Performance · DOM · Errors · Signals</p>
     </div>
     <div class="actions">
@@ -26,6 +26,7 @@
 
   <div class="exportPrivacy"><label><input type="checkbox" id="shareSafeExport"> Pseudonymize IDs and names in exports <span class="muted">(optional, for sharing; regular privacy redaction still applies)</span></label></div>
 
+  <details class="exportPrivacy"><summary>Last local export timing</summary><p class="muted">Wall-clock phases; download requested is not filesystem verification. Receipt contains no event bodies. The full timing is separate from the compressed recording.</p><pre id="exportTiming">No export attempted in this viewer.</pre><button id="exportTimingSave" disabled>Download timing receipt</button></details>
   <section id="overview" class="overview"></section>
 
   <section class="filters">
@@ -49,6 +50,7 @@
   <script src="diagnostic-native-lorebooks.js"></script>
   <script src="diagnostic-generation-research.js"></script>
   <script src="diagnostic-historical-models.js"></script>
+  <script src="diagnostic-counter-performance.js"></script>
   <script src="inspector.js"></script>
 </body>
 </html>

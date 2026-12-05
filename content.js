@@ -329,7 +329,7 @@
   const PRIVATE_IDENTIFIER_VALUE_RE = /((?:[\"']?(?:x[-_])?(?:guest[-_]?user[-_]?id|guest[-_]?id|user[-_]?id|visitor[-_]?id|device[-_]?id|client[-_]?id|anon(?:ymous)?[-_]?id|install(?:ation)?[-_]?id|fingerprint[-_]?id)[\"']?)\s*[:=]\s*[\"']?)([A-Za-z0-9._~+/=-]+)/gi;
   const SECRET_KEY_RE = /(authorization|cookie|set-cookie|password|passwd|secret|access[_-]?token|refresh[_-]?token|id[_-]?token|session|jwt|csrf|xsrf|api[_-]?key|client[_-]?secret|p?_?psid|credential)/i;
   function isSecretKey(k) {
-    if (/^(?:typesenseSearchKey|x-typesense-api-key)$/i.test(String(k || ''))) return false;
+    if (/^(?:typesenseSearchKey|x-typesense-api-key)$/i.test(String(k || ''))) return true;
     return SECRET_KEY_RE.test(k) || isPrivateIdentifierKey(k);
   }
   const JWT_RE = /\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\b/g;
@@ -1129,17 +1129,22 @@ function inspectorRedactUrlsInText(value) {
     } catch (_) {}
   }
 
-  function emitIncompleteNetwork(requestId, reason = 'timeout') {
+  function emitIncompleteNetwork(requestId, reason = 'timeout', pagehide = null) {
     const pending = pendingNetwork.get(requestId);
     if (!pending) return;
     pendingNetwork.delete(requestId);
     clearTimeout(pending.timer);
     const req = pending.event;
+    const observedAt = Date.now();
+    const startedAt = Number.isFinite(req.requestStartedAt) ? req.requestStartedAt : Number.isFinite(req.ts) ? req.ts : null;
     const out = {
       ...req, subtype: String(req.subtype || '').replace(/request$/, 'incomplete'),
       requestBody: req.body, requestHeaders: req.headers,
-      status: 0, ok: false, durationMs: Math.max(0, Date.now() - Number(req.ts || Date.now())),
-      requestCombined: true, incompleteReason: reason
+      status: 0, ok: false, durationMs: startedAt === null ? null : Math.max(0, observedAt - startedAt),
+      requestCombined: true, incompleteReason: reason, requestStartedAt: startedAt,
+      incompleteObservedAt: observedAt, responseReceivedAt: null,
+      pagehideObservedAt: pagehide?.at ?? null, pagehidePersisted: pagehide?.persisted ?? null,
+      documentDepartureAt: pagehide && !pagehide.persisted ? pagehide.at : null
     };
     delete out.body;
     delete out.headers;
@@ -1362,7 +1367,7 @@ function quotaGenerationMetadata(v){
           headers: event.headers,
           requestBody: req.body,
           requestHeaders: req.headers,
-          requestStartedAt: req.ts || null,
+          requestStartedAt: Number.isFinite(req.requestStartedAt) ? req.requestStartedAt : req.ts || null,
           requestCombined: true,
           requestFingerprint: event.requestFingerprint || req.requestFingerprint || null,
           initiator: event.initiator || req.initiator || null
@@ -1377,13 +1382,13 @@ function quotaGenerationMetadata(v){
     return true;
   }
 
-  function flushTransientAggregates(reason = 'flush') {
+  function flushTransientAggregates(reason = 'flush', pagehide = null) {
     for (const key of [...chatDraftBursts.keys()]) flushChatDraftBurst(key);
     flushDriverHeartbeatSummary();
     flushTrackerErrors();
     flushResourceAggregates();
     flushWorkerResourceAggregates();
-    for (const requestId of [...pendingNetwork.keys()]) emitIncompleteNetwork(requestId, reason);
+    for (const requestId of [...pendingNetwork.keys()]) emitIncompleteNetwork(requestId, reason, pagehide);
     flushEventQueue();
   }
 
@@ -1656,8 +1661,9 @@ function quotaGenerationMetadata(v){
     window.addEventListener('pagehide', e => {
       finishNativeNav('pagehide',false);
       finalizeAbandonedGenerationWindows('page-hidden-before-dom-check');
-      emit({ type: 'lifecycle', subtype: 'page-hide', persisted: !!e.persisted, interaction: interactionState() });
-      flushTransientAggregates('pagehide');
+      const at = Date.now();
+      emit({ type: 'lifecycle', subtype: 'page-hide', ts: at, persisted: !!e.persisted, interaction: interactionState() });
+      flushTransientAggregates('pagehide', {at, persisted: !!e.persisted});
     });
     document.addEventListener('freeze', () => {
       finishNativeNav('freeze',false);
@@ -3551,16 +3557,25 @@ function quotaGenerationMetadata(v){
           if(typeof rawMarker.eventId==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(rawMarker.eventId))data.markerRef=rawMarker.eventId;
           if(typeof rawMarker.errorCode==='string'&&/^SC-\d{3}-\d{4}$/.test(rawMarker.errorCode))data.errorCode=rawMarker.errorCode;
           if(typeof rawMarker.userAiPaired==='boolean')data.userAiPaired=rawMarker.userAiPaired;
-          if(['inspector-not-recording','inspector-not-ready','inspector-unavailable','browser-unavailable','browser-not-ready','account-not-verified','profile-unavailable','counter-tab-unavailable','rate-limit-cooldown-expired','native-network-429','persisted-hold','first-exact-reply-after-429'].includes(rawMarker.reason))data.reason=rawMarker.reason;
+          if(['inspector-not-recording','inspector-not-ready','inspector-unavailable','browser-unavailable','browser-not-ready','account-not-verified','profile-unavailable','counter-tab-unavailable','rate-limit-cooldown-expired','native-network-429','persisted-hold','first-exact-reply-after-429','post-reload-history-ready'].includes(rawMarker.reason))data.reason=rawMarker.reason;
           if(['free','get-a-taste','true-supporter','all-in','unknown'].includes(rawMarker.tier))data.tier=rawMarker.tier;
           const canonical={'send-attempt':'counter-send','confirmed':'counter-confirmed'}[rawAction]||rawAction;
-          emit({type:'driver',subtype:canonical,action:rawAction,role:'counter',phase:'event',driverNumber:data.number??null,counterEvidence:data});return;
+          emit({type:'driver',subtype:canonical,action:rawAction,role:'counter',phase:'event',driverNumber:data.number??null,counterEvidence:data,interaction:interactionState()});return;
         }
         const m = sanitize(rawMarker);
         const action = String(m.action || m.subtype || 'action').slice(0, 120);
         if (action === 'scheduler-heartbeat' || action === 'inspector-probe-heartbeat') {
           noteDriverHeartbeat(action === 'scheduler-heartbeat' ? 'scheduler' : 'probe', m);
           return;
+        }
+        // Existing legacy QuotaWire includes source time and a marker UUID.
+        // Retain only those bounded fields; do not adopt Driver's own document identity.
+        const counterWire = m.role === 'counter' && m.counterTelemetry && typeof m.counterTelemetry === 'object' ? m.counterTelemetry : null;
+        const counterEvidence = {};
+        if(counterWire){
+          if(Number.isSafeInteger(counterWire.observedAt)&&counterWire.observedAt>=946684800000&&counterWire.observedAt<=4102444800000)counterEvidence.at=counterWire.observedAt;
+          if(typeof counterWire.eventId==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(counterWire.eventId)&&counterWire.eventId===m.target)counterEvidence.markerRef=counterWire.eventId;
+          if(m.label==='post-reload-history-ready')counterEvidence.reason=m.label;
         }
         emit({
           type: 'driver',
@@ -3576,6 +3591,7 @@ function quotaGenerationMetadata(v){
           driverAttempt: m.attempt != null && m.attempt !== '' && Number.isFinite(Number(m.attempt)) ? Number(m.attempt) : null,
           driverDurationMs: m.durationMs != null && m.durationMs !== '' && Number.isFinite(Number(m.durationMs)) ? Number(m.durationMs) : null,
           driverHref: m.href ? redactString(String(m.href)).slice(0, 500) : null,
+          ...(Object.keys(counterEvidence).length?{counterEvidence}:{}),
           interaction: interactionState()
         });
         return;

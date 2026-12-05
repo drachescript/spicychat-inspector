@@ -694,7 +694,7 @@ function isPrivateIdentifierKey(k) { return PRIVATE_IDENTIFIER_KEY_RE.test(Strin
 const PRIVATE_IDENTIFIER_VALUE_RE = /((?:[\"']?(?:x[-_])?(?:guest[-_]?user[-_]?id|guest[-_]?id|user[-_]?id|visitor[-_]?id|device[-_]?id|client[-_]?id|anon(?:ymous)?[-_]?id|install(?:ation)?[-_]?id|fingerprint[-_]?id)[\"']?)\s*[:=]\s*[\"']?)([A-Za-z0-9._~+/=-]+)/gi;
 const SECRET_KEY_RE = /(authorization|cookie|set-cookie|password|passwd|secret|auth[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|session|jwt|csrf|xsrf|api[_-]?key|client[_-]?secret|p?_?psid|credential)/i;
 function isSecretKey(k) {
-  if (/^(?:typesenseSearchKey|x-typesense-api-key)$/i.test(String(k || ''))) return false;
+  if (/^(?:typesenseSearchKey|x-typesense-api-key)$/i.test(String(k || ''))) return true;
   return k !== 'authInvalidToken' && (SECRET_KEY_RE.test(k) || isPrivateIdentifierKey(k));
 }
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\b/g;
@@ -1577,7 +1577,7 @@ const SCIHistoricalModels = (() => {
     if(typeof v!=='string'||v.length>120||! /^[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)?$/.test(v)||uuid.test(v)||/sct_install_|(?:^|[-_])(?:token|secret|credential|password|apikey|api_key|bearer)(?:[-_]|$)|[A-Fa-f0-9]{24,}|[A-Za-z0-9]{40,}/i.test(v))return null;
     const parts=v.split('/'),slug=parts[parts.length-1];
     if(!/^(?:default|auto|openai|anthropic|google|meta|moonshotai|nextdayai|deepseek|mistral|qwen|llama|kimi|gpt|claude|gemini|g4|g3|g2|grok|mixtral|nous|hermes|mythomax|euryale|midnight|rose|sophia|magnum|command|dolphin|wizard|neversleep|spicychat|cohere|yi|phi|gemma|nemotron|qwq)(?:$|[-_.\d]|plus|turbo|max)/i.test(slug))return null;
-    if(parts.length===2&&!/^(?:openai|anthropic|google|meta-llama|meta|moonshotai|nextdayai|deepseek-ai|deepseek|mistralai|qwen|alibaba|nousresearch|neversleep|nvidia|cohereforai|sao10k|gryphe|huggingfaceh4|microsoft|x-ai|spicychat)$/i.test(parts[0]))return null;
+    if(parts.length===2&&!/^(?:openai|anthropic|google|meta-llama|meta|moonshotai|nextdayai|deepseek-ai|deepseek|mistralai|qwen|alibaba|nousresearch|neversleep|nvidia|cohereforai|sao10k|gryphe|huggingfaceh4|microsoft|x-ai|spicychat|anthracite-org)$/i.test(parts[0]))return null;
     return v;
   }
   function endpoint(e,allowPseudo=false){

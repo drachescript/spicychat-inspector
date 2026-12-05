@@ -74,7 +74,7 @@
   const PRIVATE_IDENTIFIER_VALUE_RE = /((?:[\"']?(?:x[-_])?(?:guest[-_]?user[-_]?id|guest[-_]?id|user[-_]?id|visitor[-_]?id|device[-_]?id|client[-_]?id|anon(?:ymous)?[-_]?id|install(?:ation)?[-_]?id|fingerprint[-_]?id)[\"']?)\s*[:=]\s*[\"']?)([A-Za-z0-9._~+/=-]+)/gi;
   const SECRET_KEY_RE = /(authorization|cookie|set-cookie|password|passwd|secret|access[_-]?token|refresh[_-]?token|id[_-]?token|session|jwt|csrf|xsrf|api[_-]?key|client[_-]?secret|p?_?psid|credential)/i;
   function isSecretKey(k) {
-    if (/^(?:typesenseSearchKey|x-typesense-api-key)$/i.test(String(k || ''))) return false;
+    if (/^(?:typesenseSearchKey|x-typesense-api-key)$/i.test(String(k || ''))) return true;
     return SECRET_KEY_RE.test(k) || isPrivateIdentifierKey(k);
   }
   const INTEREST_RE = /(sfw|nsfw|safe|safety|moder|filter|restrict|flag|feature|experiment|model|engine|provider|token|context|prompt|memory|lore|generation|temperature|top[_-]?[pk]|preset|queue|rate|limit|image|error|warning|status)/i;
@@ -207,7 +207,10 @@
     return safe;
   }
   function emit(event) {
-    window.postMessage({ source: SOURCE, pageId: PAGE_ID, event: sanitize(scrubNativeMemoryEvent({ ...event, ts: Date.now() })) }, '*');
+    const ts = Date.now();
+    const requestStart = /^(?:fetch|xhr)-request$/.test(event.subtype||'') ? {requestStartedAt: ts} : {};
+    window.postMessage({ source: SOURCE, pageId: PAGE_ID, event: sanitize(scrubNativeMemoryEvent({ ...event, ...requestStart, ts })) }, '*');
+    return ts;
   }
 
   function headersToObject(headers) {
@@ -305,7 +308,7 @@ const SCIHistoricalModels = (() => {
     if(typeof v!=='string'||v.length>120||! /^[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)?$/.test(v)||uuid.test(v)||/sct_install_|(?:^|[-_])(?:token|secret|credential|password|apikey|api_key|bearer)(?:[-_]|$)|[A-Fa-f0-9]{24,}|[A-Za-z0-9]{40,}/i.test(v))return null;
     const parts=v.split('/'),slug=parts[parts.length-1];
     if(!/^(?:default|auto|openai|anthropic|google|meta|moonshotai|nextdayai|deepseek|mistral|qwen|llama|kimi|gpt|claude|gemini|g4|g3|g2|grok|mixtral|nous|hermes|mythomax|euryale|midnight|rose|sophia|magnum|command|dolphin|wizard|neversleep|spicychat|cohere|yi|phi|gemma|nemotron|qwq)(?:$|[-_.\d]|plus|turbo|max)/i.test(slug))return null;
-    if(parts.length===2&&!/^(?:openai|anthropic|google|meta-llama|meta|moonshotai|nextdayai|deepseek-ai|deepseek|mistralai|qwen|alibaba|nousresearch|neversleep|nvidia|cohereforai|sao10k|gryphe|huggingfaceh4|microsoft|x-ai|spicychat)$/i.test(parts[0]))return null;
+    if(parts.length===2&&!/^(?:openai|anthropic|google|meta-llama|meta|moonshotai|nextdayai|deepseek-ai|deepseek|mistralai|qwen|alibaba|nousresearch|neversleep|nvidia|cohereforai|sao10k|gryphe|huggingfaceh4|microsoft|x-ai|spicychat|anthracite-org)$/i.test(parts[0]))return null;
     return v;
   }
   function endpoint(e,allowPseudo=false){
@@ -504,12 +507,12 @@ const SCIHistoricalModels = (() => {
       const initiator = shortInitiatorStack();
       const requestBody = bodyFromInit(init?.body, requestedUrl);
       const initiatorHint = initiatorSourceHint(initiator);
-      emit({ type: 'network', subtype: 'fetch-request', requestId, method, url: requestedUrl, requestedUrl, headers: headersToObject(init?.headers || input?.headers), body: requestBody, requestFingerprint: fingerprintText(`${method}|${requestedUrl}|${JSON.stringify(requestBody ?? null)}`), initiator: initiatorHint === 'extension' ? initiator : null, initiatorSourceHint: initiatorHint });
+      const requestStartedAt = emit({ type: 'network', subtype: 'fetch-request', requestId, method, url: requestedUrl, requestedUrl, headers: headersToObject(init?.headers || input?.headers), body: requestBody, requestFingerprint: fingerprintText(`${method}|${requestedUrl}|${JSON.stringify(requestBody ?? null)}`), initiator: initiatorHint === 'extension' ? initiator : null, initiatorSourceHint: initiatorHint });
       try {
         const response = await nativeFetch.apply(this, arguments);
         const responseReceivedAt = Date.now();
         const meta = {
-          type: 'network', subtype: 'fetch-response', requestId, method,
+          type: 'network', subtype: 'fetch-response', requestId, requestStartedAt, method,
           url: redactUrl(response.url || requestedUrl), requestedUrl, finalUrl: redactUrl(response.url || requestedUrl),
           status: response.status, ok: response.ok,
           responseReceivedAt,
@@ -535,7 +538,7 @@ const SCIHistoricalModels = (() => {
         } catch (_) { emit(meta); }
         return response;
       } catch (err) {
-        emit({ type: 'network', subtype: 'fetch-error', requestId, method, url: requestedUrl, requestedUrl, error: String(err), errorName: err?.name || null, likelyAbort: err?.name === 'AbortError' || (lastPageHideAt && Date.now() - lastPageHideAt < 2500), initiator, initiatorSourceHint: initiatorSourceHint(initiator), durationMs: Math.round(performance.now() - started) });
+        emit({ type: 'network', subtype: 'fetch-error', requestId, requestStartedAt, terminalObservedAt: Date.now(), method, url: requestedUrl, requestedUrl, error: String(err), errorName: err?.name || null, likelyAbort: err?.name === 'AbortError' || (lastPageHideAt && Date.now() - lastPageHideAt < 2500), initiator, initiatorSourceHint: initiatorSourceHint(initiator), durationMs: Math.round(performance.now() - started) });
         throw err;
       }
     };
@@ -563,7 +566,7 @@ const SCIHistoricalModels = (() => {
       this.addEventListener('abort', () => { meta.aborted = true; }, { once: true });
       const requestBody = bodyFromInit(body, meta.requestedUrl);
       const xhrInitiatorHint = initiatorSourceHint(meta.initiator);
-      emit({ type: 'network', subtype: 'xhr-request', requestId: meta.requestId, method: meta.method, url: meta.url, requestedUrl: meta.requestedUrl || meta.url, headers: meta.headers, body: requestBody, requestFingerprint: fingerprintText(`${meta.method}|${meta.requestedUrl || meta.url}|${JSON.stringify(requestBody ?? null)}`), initiator: xhrInitiatorHint === 'extension' ? meta.initiator : null, initiatorSourceHint: xhrInitiatorHint });
+      const requestStartedAt = emit({ type: 'network', subtype: 'xhr-request', requestId: meta.requestId, method: meta.method, url: meta.url, requestedUrl: meta.requestedUrl || meta.url, headers: meta.headers, body: requestBody, requestFingerprint: fingerprintText(`${meta.method}|${meta.requestedUrl || meta.url}|${JSON.stringify(requestBody ?? null)}`), initiator: xhrInitiatorHint === 'extension' ? meta.initiator : null, initiatorSourceHint: xhrInitiatorHint });
       this.addEventListener('loadend', () => {
         let responseBody = null;
         let responseChars = null;
@@ -599,7 +602,7 @@ const SCIHistoricalModels = (() => {
         const durationMs = Math.round((performance.now() - meta.started) * 10) / 10;
         const zeroHint = this.status === 0 ? statusZeroHint(meta) : null;
         emit({
-          type: 'network', subtype: 'xhr-response', requestId: meta.requestId, method: meta.method,
+          type: 'network', subtype: 'xhr-response', requestId: meta.requestId, requestStartedAt, method: meta.method,
           url: finalUrl, requestedUrl: meta.requestedUrl || meta.url, finalUrl,
           endpointCorrected: !!finalUrl && !!meta.requestedUrl && finalUrl !== meta.requestedUrl,
           status: this.status, durationMs, responseReceivedAt,

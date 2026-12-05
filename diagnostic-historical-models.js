@@ -21,7 +21,7 @@ const SCIHistoricalModels = (() => {
     if(typeof v!=='string'||v.length>120||! /^[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)?$/.test(v)||uuid.test(v)||/sct_install_|(?:^|[-_])(?:token|secret|credential|password|apikey|api_key|bearer)(?:[-_]|$)|[A-Fa-f0-9]{24,}|[A-Za-z0-9]{40,}/i.test(v))return null;
     const parts=v.split('/'),slug=parts[parts.length-1];
     if(!/^(?:default|auto|openai|anthropic|google|meta|moonshotai|nextdayai|deepseek|mistral|qwen|llama|kimi|gpt|claude|gemini|g4|g3|g2|grok|mixtral|nous|hermes|mythomax|euryale|midnight|rose|sophia|magnum|command|dolphin|wizard|neversleep|spicychat|cohere|yi|phi|gemma|nemotron|qwq)(?:$|[-_.\d]|plus|turbo|max)/i.test(slug))return null;
-    if(parts.length===2&&!/^(?:openai|anthropic|google|meta-llama|meta|moonshotai|nextdayai|deepseek-ai|deepseek|mistralai|qwen|alibaba|nousresearch|neversleep|nvidia|cohereforai|sao10k|gryphe|huggingfaceh4|microsoft|x-ai|spicychat)$/i.test(parts[0]))return null;
+    if(parts.length===2&&!/^(?:openai|anthropic|google|meta-llama|meta|moonshotai|nextdayai|deepseek-ai|deepseek|mistralai|qwen|alibaba|nousresearch|neversleep|nvidia|cohereforai|sao10k|gryphe|huggingfaceh4|microsoft|x-ai|spicychat|anthracite-org)$/i.test(parts[0]))return null;
     return v;
   }
   function endpoint(e,allowPseudo=false){
@@ -112,20 +112,20 @@ const SCIHistoricalReport = (()=>{
   function ground(e){
     if(H.endpoint(e,true)!=='generation'||!Number.isInteger(e.status)||e.status<200||e.status>=300)return null;
     const w=H.project(e,true), b=e.body;
-    let id=null,engines=[],createdAt=null;
+    let id=null,engines=[],createdAt=null,bodyEngines=[],withheldWitness=false;
     if(w?.availability==='inspected'){
       const row=w.rows[0]; id=row?.[0];createdAt=row?.[3]??null;
       if(row?.[1]!=='bot'&&row?.[1]!=='assistant')return null;
-      for(const v of [w.envelope.engine,row?.[2]?.engine])if(v?.[0]==='string')engines.push(v[1]);
+      for(const v of [w.envelope.engine,row?.[2]?.engine]){if(v?.[0]==='string')engines.push(v[1]);else if(v?.[0]==='withheld')withheldWitness=true;}
     }
     if(b&&typeof b==='object'&&!Array.isArray(b)&&b.message&&['bot','assistant'].includes(b.message.role)){
       const bid=H.identity(b.message.id,true);if(id&&bid&&id!==bid)return null;
       id=id||bid;createdAt=createdAt??validTs(b.message.createdAt);
-      for(const x of [b.engine,b.message.engine]){const v=asEngine(x);if(v)engines.push(v);}
+      for(const x of [b.engine,b.message.engine]){const v=asEngine(x);if(v){engines.push(v);bodyEngines.push(v);}}
     }
     if(!id)return null;
     const requested=e.requestCombined===true?asEngine(e.requestBody?.inference_model):null;
-    return {id,engines:[...new Set(engines)],createdAt,requested};
+    return {id,engines:[...new Set(engines)],createdAt,requested,recoveredWithheld:withheldWitness&&bodyEngines.length>0};
   }
   function compactGround(e){
     if(H.endpoint(e,true)!=='generation'||!Number.isInteger(e.status)||e.status<200||e.status>=300)return null;
@@ -137,15 +137,15 @@ const SCIHistoricalReport = (()=>{
   const source=e=>['spicychat-native','qol','other-extension','unknown-mixed'].includes(e.attribution?.source)?e.attribution.source:'unattributed';
   const keys=H.modelFields;const containers=H.containers;
   function report(events){
-    const summary={historyResponses:0,historyResponsesWithWitness:0,pairedHistoryResponses:0,historyCandidateValueRows:0,historyCandidateFieldsPresentRows:0,alternativeBotRows:0,alternativeFlagUnknownRows:0,alternativeCandidateValueRows:0,legacyHistoryResponses:0,invalidWitnesses:0,byAvailability:{},byInitiator:{},truncatedPages:0,returnedRows:0,inspectedRows:0,unavailableRows:0,botRows:0,identifiedBotRows:0,uniqueBotMessages:0,ageUnknownRows:0,ageBuckets:{under7Days:0,days7To29:0,days30To89:0,days90To364:0,days365Plus:0},oldestObservedCreatedAt:null,fields:{},envelopeFields:{},generationMessagesWithEngine:0,matchedLaterHistoryMessages:0,matchedDifferentDocumentMessages:0,matchedEngineAgreement:0,matchedEngineConflict:0,matchedNoRecognizedHistoricalEngine:0,matchedEngineUnknownOrWithheld:0,conflictingGenerationEngineMessages:0,correlationCapped:false};
+    const summary={historyResponses:0,historyResponsesWithWitness:0,pairedHistoryResponses:0,historyCandidateValueRows:0,historyCandidateFieldsPresentRows:0,alternativeBotRows:0,alternativeFlagUnknownRows:0,alternativeCandidateValueRows:0,legacyHistoryResponses:0,invalidWitnesses:0,byAvailability:{},byInitiator:{},truncatedPages:0,returnedRows:0,inspectedRows:0,unavailableRows:0,botRows:0,identifiedBotRows:0,uniqueBotMessages:0,ageUnknownRows:0,ageBuckets:{under7Days:0,days7To29:0,days30To89:0,days90To364:0,days365Plus:0},oldestObservedCreatedAt:null,fields:{},envelopeFields:{},generationMessagesWithEngine:0,generationMessagesRecoveredFromWithheldWitness:0,matchedLaterHistoryMessages:0,matchedDifferentDocumentMessages:0,matchedEngineAgreement:0,matchedEngineConflict:0,matchedNoRecognizedHistoricalEngine:0,matchedEngineUnknownOrWithheld:0,conflictingGenerationEngineMessages:0,correlationCapped:false};
     const generation=new Map(),unique=new Set(),matches=new Map(); const LIMIT=200000;
     const count=(o,k,n=1)=>{o[k]=(o[k]||0)+n;};
     const fieldCounts=(out,fields)=>{for(const [k,v] of Object.entries(fields||{})){const c=out[k]??(out[k]={});count(c,v[0]);}};
     // Two passes permit arbitrary event ordering and duplicate observations.
     for(const e of events){const g=ground(e),at=validTs(e.responseReceivedAt??e.ts);if(!g||!g.engines.length||at===null)continue;
-      let x=generation.get(g.id);if(!x){if(generation.size>=LIMIT){summary.correlationCapped=true;continue;}x={at,doc:e.pageId??null,engines:new Set()};generation.set(g.id,x);}if(at<x.at){x.at=at;x.doc=e.pageId??null;}for(const v of g.engines)x.engines.add(v);
+      let x=generation.get(g.id);if(!x){if(generation.size>=LIMIT){summary.correlationCapped=true;continue;}x={at,doc:e.pageId??null,engines:new Set(),recoveredWithheld:false};generation.set(g.id,x);}if(at<x.at){x.at=at;x.doc=e.pageId??null;}for(const v of g.engines)x.engines.add(v);x.recoveredWithheld||=g.recoveredWithheld;
     }
-    summary.generationMessagesWithEngine=generation.size;summary.conflictingGenerationEngineMessages=[...generation.values()].filter(g=>g.engines.size>1).length;
+    summary.generationMessagesWithEngine=generation.size;summary.generationMessagesRecoveredFromWithheldWitness=[...generation.values()].filter(g=>g.recoveredWithheld).length;summary.conflictingGenerationEngineMessages=[...generation.values()].filter(g=>g.engines.size>1).length;
     for(const e of events){
       if(H.endpoint(e,true)!=='history')continue;
       summary.historyResponses++;if(e.requestCombined===true)summary.pairedHistoryResponses++;count(summary.byInitiator,source(e));
