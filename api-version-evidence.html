@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>API version evidence</title><link rel="stylesheet" href="ui.css"></head>
+<body class="inspector"><header class="topbar"><div><h1>API version evidence</h1><p>Archive aggregate · retained passive native responses</p></div><div class="actions"><a class="buttonLink" href="inspector.html">Back to Inspector</a></div></header>
+<section class="exportPrivacy">
+<p>Read existing local Inspector records on demand. Only completed native POST /chat HTTP responses enter the sample; duplicate representations are reconciled locally. This is not a frontend version capture, a release timestamp, or a complete traffic log. No recording export, native request or upload is required.</p>
+<button id="api-read" class="primary">Read retained evidence</button>
+<label>Observed version header <select id="api-header" disabled><option value="">Read evidence first</option></select></label>
+<p id="api-status" role="status"></p>
+<h2>Local quality checks (not exported)</h2><pre id="api-quality" style="white-space:pre-wrap"></pre>
+<h2>Archive manifest preview</h2><pre id="api-preview" style="white-space:pre-wrap"></pre>
+<button id="api-download" disabled>Download reviewed aggregate JSON</button>
+<p class="muted">Missing, malformed, conflicting and unavailable header evidence is excluded from the valid-header distribution, not silently converted to a version. Missing means absent from the retained header map, not proof of server-side absence. Earlier capture, header normalization and retention gaps cannot be recovered. Separate reports may overlap; do not sum them. Review before sharing with Archive.</p>
+</section><script src="diagnostic-api-versions.js"></script><script src="api-version-evidence.js"></script></body></html>

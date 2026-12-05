@@ -1,8 +1,8 @@
 (() => {
   // Static source stamp: never call the runtime manifest API from an injected
   // page script. The runtime API can disappear after a hot extension reload.
-  const INSPECTOR_VERSION = '0.1.24';
-  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.24-20261204-r1';
+  const INSPECTOR_VERSION = '0.1.25';
+  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.25-20261204-r2';
   const PAGE_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   // The main collector and the additive Driver-support probe are two IIFEs in
   // the same content-script world. Link their shutdowns by this *instance-local*
@@ -38,6 +38,14 @@
     return null;
   }
   const PAGE_ROLE = initialPageRole();
+  // Archive capture is independent of SCT and ordinary diagnostic storage.
+  // Only small, already attributed HTTP evidence tuples are kept in memory.
+  const webVersionCapture = globalThis.SCIWebVersionCapture;
+  const webVersionEvidence = webVersionCapture?.evidenceCollector();
+  function webVersionEligible() {
+    return !extensionContextInvalidated && location.origin==='https://spicychat.ai' &&
+      !PAGE_ROLE && !initialPageRole() && !!settings && !globalThis.SCTCore?.active(settings?.sct) && !driverLink.markers && !driverLink.probes;
+  }
   const BRIDGE_SOURCE = 'SPICYCHAT_INSPECTOR_BRIDGE';
   const TEST_DRIVER_SOURCE = 'SPICYCHAT_TEST_DRIVER';
   const TEST_DRIVER_STATUS_SOURCE = 'SPICYCHAT_INSPECTOR_STATUS';
@@ -592,8 +600,10 @@ function inspectorRedactUrlsInText(value) {
     if (extensionContextInvalidated) return;
     extensionContextInvalidated = true;
     contentLifetime.invalidated = true;
+    webVersionEvidence?.reset();
     try { globalThis.SCI_SCT_CAPTURE?.reset(); } catch (_) {}
     settings = { ...(settings || {}), recording: false, captureQolInternals: false };
+    try{requestBridge('historical-model-research',{enabled:false});}catch(_){}
     try { stopDomObserver(); } catch (_) {}
     try { stopPerformanceObservers(); } catch (_) {}
     try { stopPressureSampling(); } catch (_) {}
@@ -1329,7 +1339,11 @@ function quotaGenerationMetadata(v){
       const prior = pendingNetwork.get(requestId);
       if (prior) clearTimeout(prior.timer);
       const timer = setTimeout(() => emitIncompleteNetwork(requestId, 'timeout'), NETWORK_PENDING_TIMEOUT_MS);
-      pendingNetwork.set(requestId, { event, timer });
+      let webVersionRequest=null;
+      try {
+        if(webVersionEvidence && webVersionEligible())webVersionRequest=webVersionEvidence.start(event,document);
+      } catch (_) {} // Never affect ordinary network recording.
+      pendingNetwork.set(requestId, { event, timer, webVersionRequest });
       return true;
     }
     if (/(?:response|error)$/.test(subtype) && requestId) {
@@ -1338,6 +1352,9 @@ function quotaGenerationMetadata(v){
         pendingNetwork.delete(requestId);
         clearTimeout(pending.timer);
         const req = pending.event;
+        try {
+          if(pending.webVersionRequest&&webVersionEligible())webVersionEvidence?.finish(event,pending.webVersionRequest,req,document);
+        } catch (_) {} // No new requests or body reads.
         const combined = {
           ...req,
           ...event,
@@ -1422,12 +1439,14 @@ function quotaGenerationMetadata(v){
       return;
     }
     script.dataset.sciPageId = PAGE_ID;
+    script.dataset.sciHistoricalResearch = settings?.recording===false?'off':'on';
     const startedAt = Date.now();
     bridgeStartTrigger = trigger;
     bridgeAttemptCount++;
     bridgeState = 'injected';
     script.onload = () => {
       bridgeLoadedAt = Date.now();
+      if(settings)requestBridge('historical-model-research',{enabled:settings.recording===true&&!extensionContextInvalidated});
       if (!bridgeAckAt) {
         bridgeState = 'script-loaded';
         // A ping distinguishes a script tag load from an active page bridge.
@@ -2217,6 +2236,10 @@ function quotaGenerationMetadata(v){
     if (Number.isFinite(snapshot.domElements)) lastKnownDomElements = snapshot.domElements;
     if (Number.isFinite(snapshot.mountedMessages)) lastKnownMountedMessages = snapshot.mountedMessages;
     if (Number.isFinite(snapshot.jsHeapUsedBytes)) lastKnownJsHeapUsedBytes = snapshot.jsHeapUsedBytes;
+    // Reuse existing foreground non-generation samples; no new poll or observer.
+    if(!generation&&!document.hidden&&webVersionEligible()&&/^\/(?:[a-z]{2}\/)?(?:chat|story)\//i.test(location.pathname)){
+      try { const research=globalThis.SCIGenerationResearch?.mounted(document);if(research)snapshot.generationResearch=research; } catch (_) {}
+    }
     snapshot.inspectorSelfSample=inspectorSelfSample();
     emit(snapshot);
     return snapshot;
@@ -3457,6 +3480,7 @@ function quotaGenerationMetadata(v){
       // The page bridge remains installed for the lifetime of the document, but
       // expensive correlation/render bookkeeping must sleep when recording is off.
       const rawBridgeEvent = e.data.event || {};
+      if(rawBridgeEvent.type==='lifecycle'&&rawBridgeEvent.subtype==='route-change')webVersionEvidence?.reset();
       if (settings?.sct) { try { globalThis.SCI_SCT_CAPTURE?.bridge(rawBridgeEvent); } catch (_) {} }
       if (rawBridgeEvent.type === 'lifecycle' &&
           (rawBridgeEvent.subtype === 'bridge-installed' || rawBridgeEvent.subtype === 'bridge-pong')) {
@@ -3509,6 +3533,7 @@ function quotaGenerationMetadata(v){
       }
       if (e.data.type === 'driver-marker' || e.data.type === 'counter-event-v1') {
         driverLink.markers++;
+        if(driverLink.markers===1)webVersionEvidence?.reset();
         if(!settings?.recording){driverLink.notRecording++;return;}
         const rawMarker=e.data.type==='driver-marker'?e.data.marker:(e.data.event||e.data.marker);
         if(!rawMarker||typeof rawMarker!=='object'||Array.isArray(rawMarker)){driverLink.invalidMarkers++;return;}
@@ -3565,6 +3590,22 @@ function quotaGenerationMetadata(v){
 
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message?.type==='SCT_FLUSH' && sender?.id===chrome.runtime.id && message.recordingId===settings?.sct?.recordingId) { Promise.resolve(globalThis.SCI_SCT_CAPTURE?.stop()).then(r=>sendResponse(r||{ok:false}),()=>sendResponse({ok:false}));return true; }
+    if (message?.type === 'SCI_WEB_VERSION_CAPTURE') {
+      // Only the extension popup may explicitly capture the current top-level
+      // document. No page postMessage or SCT/Driver command can trigger it.
+      if(sender?.id!==chrome.runtime.id||sender?.url!==chrome.runtime.getURL('popup.html'))return;
+      if(!webVersionCapture||window!==window.top||!webVersionEligible()||document.readyState==='loading'){
+        sendResponse({ok:false,error:'Capture unavailable in this document (loading, worker, automated test or SCT session).'});return;
+      }
+      (async()=>{
+        try {
+          const evidence=message.includeApi===true&&settings?.recording?webVersionEvidence?.snapshot(document)||[]:[];
+          const manifest=await webVersionCapture.capture(document,message.route,message.state,evidence);
+          sendResponse({ok:true,manifest});
+        } catch (_) {sendResponse({ok:false,error:'No valid native app-version or structural capture failed. Check the page and retry manually.'});}
+      })();
+      return true;
+    }
     if (message?.type !== 'SCI_COMMAND') return;
     if (message.command === 'inspector-build-status') {
       // On-demand bootstrap recovery only when no injection has been attempted.
@@ -3644,6 +3685,7 @@ function quotaGenerationMetadata(v){
     bootstrapState = 'settings-ready';
     bootstrapError = null;
     settings = verified;
+    if(bridgeLoadedAt||bridgeAckAt)requestBridge('historical-model-research',{enabled:settings.recording===true});
     configureSct(settings);
     if (collectorsInitialized) return true;
     collectorsInitialized = true;
@@ -3727,6 +3769,8 @@ function quotaGenerationMetadata(v){
       flushTransientAggregates('recording-stopped');
     }
     settings = nextSettings;
+    if(wasRecording!==!!settings.recording)requestBridge('historical-model-research',{enabled:settings.recording===true});
+    if(wasRecording!==!!settings.recording||previousSettings.sct?.recordingId!==settings.sct?.recordingId)webVersionEvidence?.reset();
     configureSct(settings);
     if(wasRecording && !settings.recording){lastTierObservation=null;lastProfileRoles=[];lastProfileAt=0;lastResolvedTierKey=null;lastLoreWitness='';lastLoreForm=null;lastLoreSave=null;}
     if(!wasRecording && settings.recording){captureEpoch++;emitSampleCalls=0;emitSampleWallMs=0;emitSampleMaxMs=0;emit({type:"lifecycle",subtype:"recording-boundary",recording:true,captureEpoch});observeNativeTier('recording-resumed');loreFormWitness('recording-resumed');}
@@ -3836,8 +3880,8 @@ function quotaGenerationMetadata(v){
   })();
   // Share the main collector's immutable source stamp; do not access runtime
   // manifest APIs from the Driver-support content-script probe.
-  const inspectorVersion = contentLifetime?.version || '0.1.24';
-  const inspectorBuildId = contentLifetime?.buildId || 'sci-content-0.1.24-20261204-r1';
+  const inspectorVersion = contentLifetime?.version || '0.1.25';
+  const inspectorBuildId = contentLifetime?.buildId || 'sci-content-0.1.25-20261204-r2';
 
   function stopStaleHeartbeat() {
     if (stopped) return;

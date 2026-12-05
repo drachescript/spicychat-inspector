@@ -33,6 +33,18 @@
     <button id="checkInspectorBuild" class="wide">Check Inspector build in active tab</button>
     <p id="inspectorBuildResult" class="markerHelp" aria-live="polite">Compares the installed extension version with the script responding from the active SpicyChat tab.</p>
     <button id="snapshotHtml" class="wide">Snapshot HTML now</button>
+    <details class="options" id="webVersionCapturePanel">
+      <summary>Web Version Capture</summary>
+      <p class="markerHelp">Archive-compatible structural JSON only. Open the desired native UI state manually first. Captures the live DOM, including any extension changes; for a native baseline, disable UI-changing extensions yourself. No raw HTML or upload.</p>
+      <label class="toggleRow compact"><span>Page</span><select id="webCaptureRoute"><option value="">Choose page…</option></select></label>
+      <label class="toggleRow compact"><span>UI state</span><select id="webCaptureState"><option value="">Choose state…</option></select></label>
+      <label class="toggleRow compact"><span>Include observed native API evidence</span><input id="webCaptureApi" type="checkbox"></label>
+      <p class="markerHelp">Optional, current document/route and version only; up to 100 distinct allowed response tuples observed during recording since loading this build. No complete request history is implied.</p>
+      <button id="webCapturePreview" class="wide" disabled>Capture and preview</button>
+      <p id="webCaptureStatus" class="markerHelp" aria-live="polite"></p>
+      <pre id="webCaptureJson" hidden style="max-height: 240px; overflow: auto; padding: 6px;"></pre>
+      <button id="webCaptureDownload" class="wide" disabled>Download reviewed JSON</button>
+    </details>
   </section>
 
   <section class="options" aria-labelledby="extensionRecoveryHeading">
@@ -50,6 +62,8 @@
   </nav>
   <div id="status" class="status"></div>
 
+  <script src="web-version-capture.js"></script>
   <script src="popup.js"></script>
+  <script src="web-version-popup.js"></script>
 </body>
 </html>
