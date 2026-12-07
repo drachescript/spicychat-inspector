@@ -20,6 +20,7 @@ const SCIHistoricalModels = (() => {
   function modelValue(v){
     if(typeof v!=='string'||v.length>120||! /^[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)?$/.test(v)||uuid.test(v)||/sct_install_|(?:^|[-_])(?:token|secret|credential|password|apikey|api_key|bearer)(?:[-_]|$)|[A-Fa-f0-9]{24,}|[A-Za-z0-9]{40,}/i.test(v))return null;
     const parts=v.split('/'),slug=parts[parts.length-1];
+    if(/^(?:NextDayAI\/MN-12B-Lyra-Spiced-v1_fp8|stheno-8b|zeta-26b)$/i.test(v))return v;
     if(!/^(?:default|auto|openai|anthropic|google|meta|moonshotai|nextdayai|deepseek|mistral|qwen|llama|kimi|gpt|claude|gemini|g4|g3|g2|grok|mixtral|nous|hermes|mythomax|euryale|midnight|rose|sophia|magnum|command|dolphin|wizard|neversleep|spicychat|cohere|yi|phi|gemma|nemotron|qwq)(?:$|[-_.\d]|plus|turbo|max)/i.test(slug))return null;
     if(parts.length===2&&!/^(?:openai|anthropic|google|meta-llama|meta|moonshotai|nextdayai|deepseek-ai|deepseek|mistralai|qwen|alibaba|nousresearch|neversleep|nvidia|cohereforai|sao10k|gryphe|huggingfaceh4|microsoft|x-ai|spicychat|anthracite-org)$/i.test(parts[0]))return null;
     return v;
@@ -109,6 +110,45 @@ const SCIHistoricalReport = (()=>{
   const H=SCIHistoricalModels;
   const validTs=v=>Number.isSafeInteger(v)&&v>=946684800000&&v<=4102444800000?v:null;
   const asEngine=v=>H.modelValue(v);
+  // Local report correlation: exact source document, transport, request ID and explicit start.
+  // A late terminal observation may lack its request body. Retain only fixed request metadata,
+  // never copy a whole earlier request or modify the underlying network observation.
+  const routeChat=v=>{try{const u=new URL(v);return u.origin==='https://prod.nd-api.com'&&!u.username&&!u.password&&u.pathname==='/chat';}catch(_){return false;}};
+  function requestKey(e){
+    const t=/^(fetch|xhr)-(request|response|error|incomplete)$/.exec(e?.subtype||'');
+    if(e?.type!=='network'||!t||e.method!=='POST'||!routeChat(e.requestedUrl||e.url)||!Number.isSafeInteger(e.tabId)||typeof e.pageId!=='string'||!e.pageId||typeof e.requestId!=='string'||!e.requestId||e.pageId.length>256||e.requestId.length>256||/REDACTED|MAX_DEPTH|CIRCULAR/i.test(e.pageId+' '+e.requestId))return null;
+    if(t[2]==='response'&&!routeChat(e.finalUrl))return null;
+    const start=validTs(e.requestStartedAt)??(t[2]==='request'||t[2]==='incomplete'&&e.requestCombined===true?validTs(e.ts):null);
+    return start===null?null:JSON.stringify([e.tabId,e.pageId,t[1],e.requestId,start]);
+  }
+  function requestMetadata(e){
+    const b=e.requestCombined===true?e.requestBody:/-request$/.test(e.subtype||'')?e.body:null;
+    if(!b||typeof b!=='object'||Array.isArray(b))return null;
+    const model=asEngine(b.inference_model),kind=b.continue_chat===true?'continuation':typeof b.alt_message_id==='string'&&H.identity(b.alt_message_id,true)?'regeneration-candidate':b.continue_chat===false&&b.alt_message_id===null?'normal-candidate':null;
+    return model!==null||kind!==null?{model,kind}:null;
+  }
+  function requestEvidence(events){
+    const groups=new Map();
+    for(const e of events){const key=requestKey(e);if(!key)continue;let g=groups.get(key);if(!g){g={starts:[],terminals:[]};groups.set(key,g);}
+      if(/-(?:response|error)$/.test(e.subtype)){g.terminals.push(e);continue;}
+      const m=requestMetadata(e);if(m){const at=/-incomplete$/.test(e.subtype)?validTs(e.incompleteObservedAt):validTs(e.ts);g.starts.push({m,at,incomplete:/-incomplete$/.test(e.subtype)});}
+    }
+    return e=>{
+      const direct=requestMetadata(e),key=requestKey(e),g=key?groups.get(key):null;
+      if(!g)return {model:direct?.model??null,kind:direct?.kind??null,source:direct?'direct':'unavailable'};
+      if(g.terminals.length!==1||g.terminals[0]!==e)return {model:null,kind:null,source:'ambiguous'};
+      const end=validTs(e.responseReceivedAt??e.terminalObservedAt??e.ts),start=validTs(e.requestStartedAt);
+      if(end===null||start===null||end<start)return {model:direct?.model??null,kind:direct?.kind??null,source:direct?'direct':'unavailable'};
+      const candidates=g.starts.filter(x=>x.at!==null&&x.at>=start&&x.at<=end);
+      // Conflicts are not resolved by whichever observation was last in the export.
+      const models=new Set([direct?.model,...candidates.map(x=>x.m.model)].filter(x=>x!==null&&x!==undefined));
+      const kinds=new Set([direct?.kind,...candidates.map(x=>x.m.kind)].filter(x=>x!==null&&x!==undefined));
+      if(models.size>1||kinds.size>1)return {model:null,kind:null,source:'conflicting'};
+      const model=[...models][0]??null,kind=[...kinds][0]??null;
+      const recovered=(model!==null&&direct?.model!==model)||(kind!==null&&direct?.kind!==kind);
+      return {model,kind,source:recovered?(candidates.some(x=>x.incomplete)?'matched-incomplete':'matched-start'):direct?'direct':'unavailable'};
+    };
+  }
   function ground(e){
     if(H.endpoint(e,true)!=='generation'||!Number.isInteger(e.status)||e.status<200||e.status>=300)return null;
     const w=H.project(e,true), b=e.body;
@@ -139,10 +179,13 @@ const SCIHistoricalReport = (()=>{
   function report(events){
     const summary={historyResponses:0,historyResponsesWithWitness:0,pairedHistoryResponses:0,historyCandidateValueRows:0,historyCandidateFieldsPresentRows:0,alternativeBotRows:0,alternativeFlagUnknownRows:0,alternativeCandidateValueRows:0,legacyHistoryResponses:0,invalidWitnesses:0,byAvailability:{},byInitiator:{},truncatedPages:0,returnedRows:0,inspectedRows:0,unavailableRows:0,botRows:0,identifiedBotRows:0,uniqueBotMessages:0,ageUnknownRows:0,ageBuckets:{under7Days:0,days7To29:0,days30To89:0,days90To364:0,days365Plus:0},oldestObservedCreatedAt:null,fields:{},envelopeFields:{},generationMessagesWithEngine:0,generationMessagesRecoveredFromWithheldWitness:0,matchedLaterHistoryMessages:0,matchedDifferentDocumentMessages:0,matchedEngineAgreement:0,matchedEngineConflict:0,matchedNoRecognizedHistoricalEngine:0,matchedEngineUnknownOrWithheld:0,conflictingGenerationEngineMessages:0,correlationCapped:false};
     const generation=new Map(),unique=new Set(),matches=new Map(); const LIMIT=200000;
+    const requestFor=requestEvidence(events);summary.requestedModelEvidence={successfulResponseObservations:0,bySource:{},knownRequestedModelObservations:0,requestedModels:{}};
     const count=(o,k,n=1)=>{o[k]=(o[k]||0)+n;};
     const fieldCounts=(out,fields)=>{for(const [k,v] of Object.entries(fields||{})){const c=out[k]??(out[k]={});count(c,v[0]);}};
     // Two passes permit arbitrary event ordering and duplicate observations.
-    for(const e of events){const g=ground(e),at=validTs(e.responseReceivedAt??e.ts);if(!g||!g.engines.length||at===null)continue;
+    for(const e of events){
+      if(H.endpoint(e,true)==='generation'&&Number.isInteger(e.status)&&e.status>=200&&e.status<300){const r=requestFor(e),q=summary.requestedModelEvidence;q.successfulResponseObservations++;count(q.bySource,r.source);if(r.model){q.knownRequestedModelObservations++;count(q.requestedModels,r.model);}}
+      const g=ground(e),at=validTs(e.responseReceivedAt??e.ts);if(!g||!g.engines.length||at===null)continue;
       let x=generation.get(g.id);if(!x){if(generation.size>=LIMIT){summary.correlationCapped=true;continue;}x={at,doc:e.pageId??null,engines:new Set(),recoveredWithheld:false};generation.set(g.id,x);}if(at<x.at){x.at=at;x.doc=e.pageId??null;}for(const v of g.engines)x.engines.add(v);x.recoveredWithheld||=g.recoveredWithheld;
     }
     summary.generationMessagesWithEngine=generation.size;summary.generationMessagesRecoveredFromWithheldWitness=[...generation.values()].filter(g=>g.recoveredWithheld).length;summary.conflictingGenerationEngineMessages=[...generation.values()].filter(g=>g.engines.size>1).length;
@@ -183,5 +226,5 @@ const SCIHistoricalReport = (()=>{
     summary.note='Retained observed response pages only. Rows and age buckets are observations, not account-wide totals. Candidate paths are bounded; historical values are hints until native semantics are verified. Legacy filtered history is unavailable, not missing. UUID correlation is not account attestation. Current settings never backfill old messages.';
     return summary;
   }
-  return {report,ground,compactGround};
+  return {report,ground,compactGround,requestEvidence};
 })();

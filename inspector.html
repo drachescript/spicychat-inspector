@@ -9,13 +9,14 @@
 <body class="inspector">
   <header class="topbar">
     <div>
-      <h1>SpicyChat Inspector <small id="version">v0.1.26</small></h1>
+      <h1>SpicyChat Inspector <small id="version">v0.1.27</small></h1>
       <p>Network · State · Performance · DOM · Errors · Signals</p>
     </div>
     <div class="actions">
       <a class="buttonLink" href="sct.html">Creator Tools</a>
       <a class="buttonLink" href="changelog.html" target="_blank" rel="noopener noreferrer">Changelog</a>
       <a class="buttonLink" href="compare-recordings.html">Compare recordings</a>
+      <a class="buttonLink" href="driver-comparison.html">Compare Driver evidence</a>
       <a class="buttonLink" href="research-coverage.html">Research coverage</a>
       <a class="buttonLink" href="api-version-evidence.html">API version evidence</a>
       <button id="refresh">Refresh</button>
@@ -34,7 +35,7 @@
     <select id="typeFilter">
       <option value="">All types</option>
       <option>network</option><option>performance</option><option>error</option>
-      <option>websocket</option><option>state</option><option>storage</option><option>dom</option><option>qol</option><option>lifecycle</option><option>research</option>
+      <option>websocket</option><option>state</option><option>storage</option><option>dom</option><option>qol</option><option>lifecycle</option><option>research</option><option>counter-maintenance</option>
     </select>
     <label><input id="interestingOnly" type="checkbox"> Interesting only</label>
     <span id="count" class="muted"></span>
@@ -50,6 +51,7 @@
   <script src="diagnostic-native-lorebooks.js"></script>
   <script src="diagnostic-generation-research.js"></script>
   <script src="diagnostic-historical-models.js"></script>
+  <script src="diagnostic-counter-maintenance.js"></script>
   <script src="diagnostic-counter-performance.js"></script>
   <script src="inspector.js"></script>
 </body>

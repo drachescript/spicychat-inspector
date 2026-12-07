@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "SpicyChat Inspector",
-  "version": "0.1.26",
+  "version": "0.1.27",
   "description": "Privacy-safe SpicyChat diagnostics for performance, network requests, errors, chat rendering, and QoL extension activity.",
   "permissions": [
     "storage",
@@ -34,6 +34,7 @@
         "sct-content.js",
         "web-version-capture.js",
         "diagnostic-generation-research.js",
+        "diagnostic-counter-maintenance.js",
         "content.js"
       ],
       "run_at": "document_start"

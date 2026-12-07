@@ -1,8 +1,8 @@
 (() => {
   // Static source stamp: never call the runtime manifest API from an injected
   // page script. The runtime API can disappear after a hot extension reload.
-  const INSPECTOR_VERSION = '0.1.25';
-  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.25-20261204-r2';
+  const INSPECTOR_VERSION = '0.1.27';
+  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.27-20261207-r2';
   const PAGE_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   // The main collector and the additive Driver-support probe are two IIFEs in
   // the same content-script world. Link their shutdowns by this *instance-local*
@@ -578,6 +578,7 @@ function inspectorRedactUrlsInText(value) {
   function isCriticalInspectorEvent(event) {
     if (!event) return false;
     if (event.pinned === true || event.type === 'marker' || event.type === 'marker-context') return true;
+    if (event.type === 'counter-maintenance') return true; // rare phase; best-effort before navigation, never pinned
     if (event.type === 'error' && event.likelyNonCriticalTracker !== true) return true;
     if (event.type === 'lifecycle' && /^(page-hide|page-freeze|network-offline)$/.test(event.subtype || '')) return true;
     if (event.type === 'performance' && event.subtype === 'long-task' && Number(event.durationMs) >= 1000) return true;
@@ -2982,6 +2983,14 @@ function quotaGenerationMetadata(v){
   }
   function stackLooksLikeQolObserverWrapper(stack) {
     const text = String(stack || '');
+    const wrapper = /(?:chrome|moz)-extension:\/\/[^/\s)]+\/content\/generation-metadata-bridge\.js(?=[:?#\s)]|$)/i.exec(text);
+    if (wrapper && passiveQolIdentity()?.version) {
+      const downstream=text.slice(wrapper.index+wrapper[0].length);
+      // A deeper native frame is evidence of an observing wrapper, not a QoL-owned request.
+      // Other extension frames before the first native frame make initiation ambiguous.
+      const native=/https:\/\/spicychat\.ai\/(?:assets\/)?(?:vendor|common|index)[^\s)]*\.js/i.exec(downstream);
+      if(native&&!/(?:chrome|moz)-extension:\/\//i.test(downstream.slice(0,native.index)))return true;
+    }
     return /(?:observedFetch|observedXHR|observedXhr|card-token-main\.js)/i.test(text) && stackHasSpicyNativeFrame(text);
   }
   function classifyNetwork(event) {
@@ -3504,6 +3513,14 @@ function quotaGenerationMetadata(v){
     // Optional SpicyChat Test Driver bridge. Inspector remains completely
     // independent: with no Driver installed these messages simply never occur.
     if (e.data.source === TEST_DRIVER_SOURCE) {
+      if (e.data.type === SCI_MAINTENANCE.SCHEMA) {
+        // Separate diagnostic-only transport. The receipt timestamp and Inspector
+        // page identity are not producer fields. No postMessage reply or retry.
+        if (!settings?.recording || extensionContextInvalidated) return;
+        const maintenanceEvidence=SCI_MAINTENANCE.receive(e.data,{sameWindow:e.source===window,origin:e.origin,expectedOrigin:location.origin});
+        if (maintenanceEvidence) queuePayload({type:'counter-maintenance',subtype:SCI_MAINTENANCE.SCHEMA,ts:Date.now(),pageId:PAGE_ID,maintenanceEvidence});
+        return;
+      }
       if (e.data.type === 'probe-inspector') {
         driverLink.probes++;
         driverProbeCount++;
@@ -3896,8 +3913,8 @@ function quotaGenerationMetadata(v){
   })();
   // Share the main collector's immutable source stamp; do not access runtime
   // manifest APIs from the Driver-support content-script probe.
-  const inspectorVersion = contentLifetime?.version || '0.1.25';
-  const inspectorBuildId = contentLifetime?.buildId || 'sci-content-0.1.25-20261204-r2';
+  const inspectorVersion = contentLifetime?.version || '0.1.27';
+  const inspectorBuildId = contentLifetime?.buildId || 'sci-content-0.1.27-20261207-r2';
 
   function stopStaleHeartbeat() {
     if (stopped) return;

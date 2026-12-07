@@ -1,3 +1,12 @@
+## 0.1.27
+- Correct the content runtime and Driver-support probe version/build stamps to match the released manifest. Older retained records are not relabeled.
+- Recognize the observed Lyra engine and two known requested-model aliases under the existing conservative identifier rules. Match late response request metadata only by exact native route, tab, document, transport, request ID and start time; conflicts remain unknown. Raw responses and incomplete observations remain separate.
+- Separate Counter performance by observed tab identity, with explicit visibility, scoped HTTP-success and active request-window measurements. Window overlap is not CPU attribution; no inferred generations.
+- Recognize the QoL generation metadata observer wrapper when deeper native stack evidence and QoL presence support it. Preserve wrapper evidence in compact diagnostics.
+- Add a manually initiated, local Driver-export comparison using existing retained dispatch and performance marker identities. Stream selected records in a worker and export aggregate measurements only; no new protocol or telemetry.
+- Reduce per-event Blob part overhead during local export and release temporary projection data after summary construction. Keep a single consistent read-only snapshot and existing privacy filtering. Performance gain requires live measurement.
+- Add passive, strictly validated Counter maintenance phase observations, compatible with the agreed separate Driver diagnostic transport. Deduplicate retained phase identities, flag conflicts, distinguish reservations, attempts, cancellations and producer completions, and correlate actual navigation/readiness independently with exact legacy marker evidence. Preserve source/receipt times, separate visibility and reservation-relative timing; redact identities in share-safe exports. No new requests, polling, DOM scans, permissions, execution authority or automatic actions.
+
 ## 0.1.26
 - Add Counter-specific retained performance reports: same-document script candidates, visibility and generation/history windows, maintenance dispatch-to-navigation-to-ready observations, normalized retained-span/confirmation rates, and sampled Inspector cost. Driver reservations/cancellations remain separately owned by Driver; absent wire evidence is unknown.
 - Preserve explicit request-start, incomplete-observation and pagehide/departure times, including late terminal observations after a pending capture expires. Keep legacy incomplete timestamps and existing Driver marker contracts unchanged; do not infer an HTTP result.

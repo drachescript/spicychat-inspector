@@ -1228,7 +1228,7 @@ function compactInteractionState(i) {
 function compactAttribution(a) {
   if (!a || typeof a !== 'object') return undefined;
   const out = {};
-  for (const key of ['source','confidence','triggerSource','executor','reason']) if (a[key] != null) out[key] = a[key];
+  for (const key of ['source','confidence','triggerSource','executor','observedBy','reason']) if (a[key] != null) out[key] = a[key];
   return Object.keys(out).length ? out : undefined;
 }
 function decorateCompactProjection(e, out) {
@@ -1392,6 +1392,7 @@ function buildLayoutShiftDiagnostics(events) {
 }
 
 function compactVersionProjection(e) {
+  if(e.type==='counter-maintenance')return SCI_MAINTENANCE.retainedProjection(e,true)||{type:'counter-maintenance',subtype:'invalid',ts:Number.isSafeInteger(e.ts)?e.ts:null};
   const evidence=SCI_REPORT.project(e);if(evidence)return evidence;
   if(e.type==='dom'&&['native-navigation-click','native-navigation-result'].includes(e.subtype))return nativeNavigationProjection(e);
   if (e.type==='performance' && ['layout-shift-capability','layout-shift-batch'].includes(e.subtype)) return {type:e.type,subtype:e.subtype,ts:e.ts,pageId:e.pageId,pageUrl:e.pageUrl||e.url,layoutEpoch:e.layoutEpoch,status:e.status,entries:e.entries,observedEntries:e.observedEntries,omittedEntries:e.omittedEntries,browserReportedDrops:e.browserReportedDrops};
@@ -1490,6 +1491,8 @@ function compactVersionProjection(e) {
 // cursor transaction. New writes/pruning cannot cause mismatched export scopes.
 async function readExportSnapshot(db, button, pseudonymize) {
   const projected=[], eventParts=[];
+  let chunk=[],chunkChars=0;
+  const flushChunk=()=>{if(chunk.length){eventParts.push(chunk.join(''));chunk=[];chunkChars=0;}};
   let firstTs=null,lastTs=null,scanned=0,projectionMs=0,sanitizeSerializeMs=0;
   const started=performance.now();
   await new Promise((resolve,reject)=>{
@@ -1507,7 +1510,8 @@ async function readExportSnapshot(db, button, pseudonymize) {
         const t=performance.now();const p=compactVersionProjection(e);if(p)projected.push(p);
         const u=performance.now();projectionMs+=u-t;
         const json=JSON.stringify(pseudonymize(sanitizeEventForExport(e)));sanitizeSerializeMs+=performance.now()-u;
-        eventParts.push(scanned?',':'',json);
+        chunk.push(scanned?',':'',json);chunkChars+=json.length+1;
+        if(chunk.length>=512||chunkChars>=1048576)flushChunk();
         scanned++;
         if(button&&scanned%500===0)button.textContent=`Reading ${scanned.toLocaleString()} events…`;
         cursor.continue();
@@ -1518,6 +1522,7 @@ async function readExportSnapshot(db, button, pseudonymize) {
     tx.onerror=()=>reject(cursorError||tx.error||new Error('Inspector export transaction failed.'));
     tx.onabort=()=>reject(cursorError||tx.error||new Error('Inspector export transaction aborted.'));
   });
+  flushChunk();
   return {projected,eventParts,firstTs,lastTs,scanned,timing:{cursorWallMs:performance.now()-started,projectionMs,sanitizeSerializeMs}};
 }
 
@@ -1841,7 +1846,7 @@ function isKnownDailyMessageLimitEvent(e) {
   return /(?:daily|per[ -]?day|24[ -]?hour).{0,40}(?:message|limit|quota)|(?:message|quota).{0,40}(?:daily|per[ -]?day|24[ -]?hour)/i.test(message); // Code alone is a rate limit, not proof of daily quota.
 }
 
-function buildCounterDriverDiagnostics(events) {
+function buildCounterDriverDiagnostics(events,bounds=null) {
   const raw = events.filter(e => e.type === 'driver' && e.subtype !== 'inspector-probe-heartbeat' && !QUOTA_RESEARCH_ACTIONS.has(e.subtype));
   const primaries = raw.filter(e => typeof e.pageId === 'string' || !Number.isFinite(Number(e.driverTs)));
   const mirrors = raw.filter(e => typeof e.pageId !== 'string' && Number.isFinite(Number(e.driverTs)));
@@ -1942,7 +1947,7 @@ function buildCounterDriverDiagnostics(events) {
   const laterConfirmedTimeouts=timeoutMarkers.filter(e=>(confirmationByNumber.get(Number(e.driverNumber))||0)>eventTs(e)).length;
   return {
     recoveryTiming:SCI_DIAG.counterRecovery(logical,events),
-    performanceCoordination:SCI_COUNTER_PERF.report(events,logical),
+    performanceCoordination:SCI_COUNTER_PERF.report(events,logical,bounds),
     responseTimeouts:timeoutMarkers.length, laterConfirmedTimeouts, timeoutWithoutLaterConfirmation:timeoutMarkers.length-laterConfirmedTimeouts,
     confirmationHttpDifference:confirms.length?new Set(confirmNums).size-observedChat200:null,
     confirmationHttpNote:'Driver-confirmed unique numbers and captured HTTP successes are independent coverage measurements, not an exact per-request reconciliation. A later confirmation is not proof that a new generation was sent.',
@@ -3359,10 +3364,12 @@ function buildQuotaTrackerDiagnostics(events,rows){
 }
 function buildGenerationQuotaResearch(events,captureBounds=null){
   const rows=[],seen=new Set(),requests=new Map();let first=null,last=null;
+  const exactRequestEvidence=SCIHistoricalReport.requestEvidence(events);
   for(const e of events){const ts=eventTs(e);if(ts>0){first=first==null?ts:Math.min(first,ts);last=last==null?ts:Math.max(last,ts);}if(e.type==='network'&&e.requestId&&isNetworkRequestEvent(e))requests.set(`${e.pageId||''}|${e.requestId}`,e);}
   for(const e of events){if(!isQuotaGenerationResponse(e)||!eventTs(e))continue;const key=e.requestId?`${e.pageId||''}|${e.requestId}`:null;if(key&&seen.has(key))continue;if(key)seen.add(key);
     const req=requestBodyOf(requests.get(key)||e),status=e.status==null?null:Number(e.status);let kind='unknown';
     if(req?.continue_chat===true)kind='continuation';else if(typeof req?.alt_message_id==='string'&&req.alt_message_id)kind='regeneration-candidate';else if(req?.continue_chat===false&&Object.prototype.hasOwnProperty.call(req,'alt_message_id')&&req.alt_message_id===null)kind='normal-candidate';
+    const exact=exactRequestEvidence(e);if(exact.source==='matched-incomplete'||exact.source==='matched-start')kind=exact.kind??kind;else if(['conflicting','ambiguous'].includes(exact.source))kind='unknown';
     const tier=quotaTierProjection(e);rows.push({ts:eventTs(e),status:Number.isFinite(status)?status:null,kind,code:quotaErrorCode(e),headers:quotaHeaders(e),tier:safeObservedTier(tier.observedTier),tierEpoch:tier.tierEpoch??null,tierEvidence:tier.tierEvidence||null,pageId:e.pageId,tabId:e.tabId,startTs:safeResearchCount(e.requestStartedAt),conversationScope:quotaConversationScope(e.pageUrl||e.href||'',safeObservedTier(tier.observedTier))});
   }
   if(Number.isFinite(captureBounds?.firstTs))first=captureBounds.firstTs;if(Number.isFinite(captureBounds?.lastTs))last=captureBounds.lastTs;
@@ -4288,7 +4295,7 @@ function buildSummary(events, captureBounds = null) {
   }
 
   const researchExport = buildResearchExportDiagnostics(events);
-  const counterDriver = buildCounterDriverDiagnostics(events);
+  const counterDriver = buildCounterDriverDiagnostics(events,captureBounds);
   const qolTrace = buildQolTraceDiagnostics(events);
   // Final export-time interval reconstruction is more reliable than provisional
   // capture-time attribution, especially when v1/v2 telemetry arrives out of order.
@@ -4444,7 +4451,7 @@ function renderOverview() {
   if(s.lorebookImportResearch?.paginationResearch?.readsWithEntryArrays){const p=s.lorebookImportResearch.paginationResearch,b=p.largestCompleteSequences[0];extra.push(`<div><strong>Lorebook pagination:</strong> ${p.entryCursorReads} entry-cursor reads · ${p.completeObservedSequences} candidate sequences with complete observed ID coverage${b?` · largest ${b.uniqueEntries}/${b.expectedEntries} entries`:''} · ${p.rapidIdenticalHeadPairs} rapid repeated heads. <em>Does not verify saved backup or exact cursor values.</em></div>`);}
   if(s.lorebookImportResearch?.successfulCreates){const l=s.lorebookImportResearch;extra.push(`<div><strong>Lorebook import research:</strong> ${l.successfulCreates} successful create response(s) · ${l.gapCount} gaps ≥30s · ${Math.round(l.gapTotalMs/1000)}s in those gaps. <em>Visibility and reload correlations are not evidence of automatic resume.</em></div>`);}
   if(s.chatExportResearch?.historyResponses || s.chatExportResearch?.resourceOnlyObservations || s.chatExportResearch?.reportedOperations?.length){const x=s.chatExportResearch;extra.push(`<div><strong>Chat export research:</strong> ${x.historyResponses} history response(s) · ${x.resourceOnlyObservations} additional resource-only observation(s) · ${x.reportedOperations.length} reported export operation(s). <em>History traffic may be native; only explicit markers establish export outcomes.</em></div>`);}
-  if(s.historicalModelResearch){const h=s.historicalModelResearch;extra.push(`<div><strong>Historical generation model research:</strong> history pages with pre-projection evidence ${h.historyResponsesWithWitness}/${h.historyResponses} · inspected bot rows ${h.botRows} · unique identified bot messages ${h.uniqueBotMessages} · candidate-bearing bot rows ${h.historyCandidateValueRows} · alternative rows ${h.alternativeBotRows} · 90+ day row observations ${h.ageBuckets.days90To364+h.ageBuckets.days365Plus} · generation engine ground truth ${h.generationMessagesWithEngine} · recovered withheld witnesses ${h.generationMessagesRecoveredFromWithheldWitness} · later exact-ID matches ${h.matchedLaterHistoryMessages} · engine agreement ${h.matchedEngineAgreement} · conflict ${h.matchedEngineConflict} · no recognized historical engine ${h.matchedNoRecognizedHistoricalEngine} · unknown/withheld ${h.matchedEngineUnknownOrWithheld} · truncated pages ${h.truncatedPages}. <em>Legacy filtered pages are not evidence of missing fields. Candidate coverage is not exhaustive.</em></div>`);}
+  if(s.historicalModelResearch){const h=s.historicalModelResearch;extra.push(`<div><strong>Historical generation model research:</strong> history pages with pre-projection evidence ${h.historyResponsesWithWitness}/${h.historyResponses} · inspected bot rows ${h.botRows} · unique identified bot messages ${h.uniqueBotMessages} · candidate-bearing bot rows ${h.historyCandidateValueRows} · alternative rows ${h.alternativeBotRows} · 90+ day row observations ${h.ageBuckets.days90To364+h.ageBuckets.days365Plus} · generation engine ground truth ${h.generationMessagesWithEngine} · recovered withheld witnesses ${h.generationMessagesRecoveredFromWithheldWitness} · requested-model evidence ${h.requestedModelEvidence?.knownRequestedModelObservations??'?'} / ${h.requestedModelEvidence?.successfulResponseObservations??'?'} success observations · late metadata matches ${h.requestedModelEvidence?.bySource?.['matched-incomplete']??0} · later exact-ID matches ${h.matchedLaterHistoryMessages} · engine agreement ${h.matchedEngineAgreement} · conflict ${h.matchedEngineConflict} · no recognized historical engine ${h.matchedNoRecognizedHistoricalEngine} · unknown/withheld ${h.matchedEngineUnknownOrWithheld} · truncated pages ${h.truncatedPages}. <em>Legacy filtered pages are not evidence of missing fields. Candidate coverage is not exhaustive.</em></div>`);}
   if(s.generationResearch){const g=s.generationResearch,m=g.metadataStorage,c=g.context,h=g.story;extra.push(`<div><strong>Generation research:</strong> metadata storage markers ${m.observedMarkers??'unknown'} · timed ${m.timedMarkers??'unknown'} · mean ${m.meanWallMs==null?'unknown':Math.round(m.meanWallMs*10)/10+'ms'} · native displayed capacity ${c.latestNativeCapacity?.tokens??'unknown'} · QoL estimate samples ${c.qolEstimateSamples} · reported prompt + reserve samples ${c.qolPromptSamples} · Story Clock ${h.clockSamples} · Story Moments ${h.momentSamples}. <em>Retained observations only; capacity is not context allocation and mounted journals are not full history.</em></div>`);}
   if(s.nativeLorebookResearch?.observed){const l=s.nativeLorebookResearch;extra.push(`<div><strong>Native Lorebook research:</strong> ${l.inventory.distinctObservedEntries} observed entries in ${l.inventory.books} books · ${l.attachments.successfulResponses} successful Persona attach responses · ${l.generation.priorPersonaAttachResponse} generation responses with prior Persona attachment evidence · ${l.chatbot?.observedResponses??0} Chatbot detail observations · ${l.attachments.shapeWitnesses??0} Persona schema witnesses. <em>Native activation, effective attachments and token allocation remain unknown.</em></div>`);}
   if(s.lorebookOperations?.observedRequests){
@@ -4556,6 +4563,8 @@ function renderOverview() {
   if(s.counterDriver?.performanceCoordination){
     const p=s.counterDriver.performanceCoordination,m=p.maintenance,c=p.continuity;
     if(p.driverDocuments)extra.push(`<div><strong>Counter performance:</strong> ${p.driverDocuments} marked document(s) · ${p.performance.longTasks} Long Tasks · ${p.longTaskMsPerRetainedDocumentMinute??'?'} ms / retained document-minute · ${p.longTaskMsPerConfirmedDocumentNumber??'?'} ms / confirmed document-number. Reload dispatch markers ${m.requests}; observed same-tab navigation ${m.navigationObserved}; ready ${m.completed}; ambiguous ${m.ambiguous}; navigation not observed ${m.unobserved}. <em>Retained spans and confirmation observations are not complete runtime or generation coverage.</em></div>`);
+    if(p.tabCohorts?.count)extra.push(`<div><strong>Counter tab cohorts:</strong> ${p.tabCohorts.count} observed tab identities; ${p.tabCohorts.rows.map((r,i)=>`#${i+1}: ${r.performance.longTasks} tasks · ${r.longTaskMsPerSuccessfulScopedHttpGeneration??'?'} ms / scoped HTTP success · ${r.activeLongTaskOverlapMsPerWindowMinute??'?'} ms active overlap / window-minute`).join(' | ')}. <em>Observed spans only; not a controlled benchmark.</em></div>`);
+    const w=p.maintenanceProtocol;if(w&&(w.wireObservations||w.invalidWireObservations))extra.push(`<div><strong>Structured Counter maintenance:</strong> ${w.phaseObservations.reserved} reserved · ${w.phaseObservations.dispatched} dispatched · ${w.phaseObservations.cancelled} cancelled · ${w.unconflictedProducerCompletions} unconflicted producer completions · ${w.verifiedCompletions} independently correlated completions. Unified scoped dispatch attempts ${w.dispatchAttempts}; exact legacy co-emissions ${w.exactLegacyCoemissions}; identity conflicts ${w.identityConflicts}; terminal conflicts ${w.terminalConflicts}; ambiguous phases ${w.ambiguousPhases}; invalid retained observations ${w.invalidWireObservations}. <em>Legacy counts above are separate evidence views, not additional attempts. Retention and missing phases limit coverage.</em></div>`);
     if(c.incompleteObservations)extra.push(`<div><strong>Network continuity:</strong> ${c.incompleteObservations} incomplete request observation(s) · explicit interruption times ${c.explicitInterruptionObservation} · later exact terminal observations ${c.withLaterTerminal} · incomplete identities without terminal ${c.withoutTerminal}. <em>Incomplete records are not HTTP results.</em></div>`);
   }
   if (s.counterDriver?.logicalEvents) {
@@ -5273,6 +5282,7 @@ function stripQuotaAccountScope(value,depth=0){
   const out={};for(const [k,v] of Object.entries(value)){if(/^(?:scope|account[-_]?scope(?:[-_]?id)?|account[-_]?(?:id|uuid))$/i.test(k))continue;out[k]=stripQuotaAccountScope(v,depth+1);}return out;
 }
 function sanitizeEventForExport(event) {
+  if(event.type==='counter-maintenance')return SCI_MAINTENANCE.retainedProjection(event,true)||{type:'counter-maintenance',subtype:'invalid',ts:Number.isSafeInteger(event.ts)?event.ts:null};
   if(event.type==='qol'&&event.feature==='generation-quota')event=stripQuotaAccountScope(event);
   if(event.type==='qol'&&event.feature==='generation-quota'&&event.subtype==='account')event={...event,payload:{accountEvidenceObserved:true},meta:null,counts:null};
   if(event.type==='driver'&&QUOTA_RESEARCH_ACTIONS.has(event.subtype)){const p=compactVersionProjection(event);return sanitizeForExport(p?{...p,id:typeof event.id==='number'?event.id:undefined}:{type:'driver',subtype:'quota-research-invalid',ts:event.ts});}
@@ -5297,6 +5307,7 @@ function makeShareSafePseudonymizer() {
   const identifierKeys=/^(?:id|botid|characterid|lorebookid|userid|creator_user_id|conversationid|messageid|pageid|sessionid|workerSessionId|traceSessionId|requestId|driverTarget|itemId|character_id|conversation_id|alt_message_id|jobId|bulkRunId|runId|helperSessionId|accountScope|accountScopeId|accountId|accountUuid)$/i;
   const labelKeys=/^(?:name|creator_username|displayName|username|creatorName|botName|lorebookName|characterName)$/i;
   function transform(value,key='',depth=0) {
+    if(key==='maintenanceEvidence')return SCI_MAINTENANCE.aliasEvent(value,x=>pseudo(x.toLowerCase(),'uuid'))||null;
     if(depth>24)return '[MAX_DEPTH]';
     if(value==null||typeof value==='boolean'||typeof value==='number')return value;
     if(Array.isArray(value))return value.map(x=>transform(x,key,depth+1));
@@ -5343,7 +5354,7 @@ async function exportJson() {
     const shareSafe = $('#shareSafeExport')?.checked === true;
     receipt.pseudonymized=shareSafe;
     const pseudonymize = shareSafe ? makeShareSafePseudonymizer() : x => x;
-    const recentSample=allEvents.slice();
+    const recentSample=allEvents.slice(),recentSampleCount=recentSample.length;
     button.textContent='Reading retained events…';
     const snapshot=await readExportSnapshot(db,button,pseudonymize);
     Object.assign(receipt,snapshot.timing,{retainedEvents:snapshot.scanned});
@@ -5360,14 +5371,16 @@ async function exportJson() {
     const fullCaptureVersions=sanitizeForExport(summarizeExportSnapshot({...snapshot,retentionLimit}));
     const recentSampleSummary=buildSummary(sanitizeForExport(recentSample),{scope:"ui-sample",retainedEvents:total,retentionLimit});
     receipt.summaryWallMs=performance.now()-summaryStart;
+    snapshot.projected.length=0; // release projection once both summary calculations have finished
+    recentSample.length=0; // local copy only
     const meta = {
       exportPreparationTiming:{...receipt,outcome:'pre-compression',note:'Wall time; full export timing is available separately in the local viewer.'},
       exportedAt: new Date().toISOString(), extension: 'SpicyChat Inspector', version, shareSafePseudonymized:shareSafe,
       storedEvents: total,
       exportSnapshot:{method:"single-readonly-cursor",retainedEvents:total,serializedEvents:total,scope:"retained records only; not recording completeness"},
       note: 'Defense-in-depth sanitization is applied at capture/storage and again during export. Sensitive network payloads are metadata-only by default: chat text/history, persona text, account/profile fields, character-authoring text, Rulebook instructions/descriptions/labels, image uploads, third-party payloads, Lorebook entry content/keywords and native Memory text are redacted while diagnostic counts/IDs/status/model fields and fingerprints are retained where useful. Confirmed first-message render timing excludes unverified DOM signals. Export reads IndexedDB directly and uses gzip when supported. DOM batches retain aggregate counts but only a compact representative sample. Attribution is evidence-based.',
-      summaryScope: 'full capture compact projection (not raw event count)', loadedSampleEvents: recentSample.length,
-      eventCountScopes:{storedEvents:total,fullProjectionEvents:fullCaptureVersions.summary?.totalEvents??null,recentLoadedSampleEvents:recentSample.length,projectionOmitsLowValueEvents:true},
+      summaryScope: 'full capture compact projection (not raw event count)', loadedSampleEvents: recentSampleCount,
+      eventCountScopes:{storedEvents:total,fullProjectionEvents:fullCaptureVersions.summary?.totalEvents??null,recentLoadedSampleEvents:recentSampleCount,projectionOmitsLowValueEvents:true},
       networkPrivacyPolicy: { chatText:'redacted', conversationHistory:'metadata-only', personaText:'metadata-only', accountProfile:'metadata-only', characterAuthoringText:'metadata-only', rulebookAuthoredText:'metadata-only', lorebookEntryContent:'redacted', lorebookEntryKeywords:'redacted', nativeMemoryContent:'redacted', urlQueryValues:'redacted', urlFragments:'redacted', imageUploads:'metadata-only', thirdPartyBodies:'metadata-only', typesenseSearch:'metadata-only (counts, no favorite IDs/hits)', retainedDiagnostics:['IDs where useful','status/error codes','model/inference settings','NSFW flags','timestamps','lengths/counts','fnv1a32 fingerprints'] },
       lorebookPrivacyPolicy: { entryContent: 'redacted', entryKeywords: 'redacted', retainedDiagnostics: ['IDs','names','versions','timestamps','lengths/counts','fnv1a32 fingerprints'], scope: 'SpicyChat /lorebooks API request/response bodies' },
       summary: fullCaptureVersions.summary,
@@ -5382,6 +5395,7 @@ async function exportJson() {
     parts.push(']}');
     button.textContent = 'Building file…';
     const rawBlob = new Blob(parts, { type: 'application/json' });
+    snapshot.eventParts.length=0;parts.length=0;
     receipt.blobPreparationWallMs=performance.now()-blobStart;receipt.rawBytes=rawBlob.size;
     let blob = rawBlob;receipt.compressionWallMs=null;
     let ext = '.json';
