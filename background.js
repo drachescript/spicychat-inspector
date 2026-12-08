@@ -2582,6 +2582,10 @@ async function prepareIncomingEvent(rawEvent, sender) {
     tabId,
     url: rawEvent?.url || sender.tab?.url || ''
   };
+  delete event.installedVersionAtReceipt;
+  if (typeof event.recordingProducerVersion === "string" && /^\d{1,5}\.\d{1,5}\.\d{1,5}$/.exec(event.recordingProducerVersion)?.[0] === event.recordingProducerVersion && event.recordingProducerBuild === `sci-content-${event.recordingProducerVersion}-source-v1`) {
+    event.installedVersionAtReceipt = chrome.runtime.getManifest().version;
+  } else { delete event.recordingProducerVersion; delete event.recordingProducerBuild; }
   event = applyDomMutationTextPrivacy(event).event;
   const explicitRole = event.pageRole || recommendationWorkerRoleFromUrl(event.href || event.pageUrl || event.url || sender.tab?.url);
   if (event.type === 'lifecycle' && event.subtype === 'page-start' && Number.isInteger(tabId)) {

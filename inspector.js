@@ -1491,6 +1491,7 @@ function compactVersionProjection(e) {
 // cursor transaction. New writes/pruning cannot cause mismatched export scopes.
 async function readExportSnapshot(db, button, pseudonymize) {
   const projected=[], eventParts=[];
+  const runtimeEvidence=SCIRuntimeVersion.collector();
   let chunk=[],chunkChars=0;
   const flushChunk=()=>{if(chunk.length){eventParts.push(chunk.join(''));chunk=[];chunkChars=0;}};
   let firstTs=null,lastTs=null,scanned=0,projectionMs=0,sanitizeSerializeMs=0;
@@ -1506,6 +1507,7 @@ async function readExportSnapshot(db, button, pseudonymize) {
         const cursor=req.result;
         if(!cursor)return;
         const e=cursor.value||{};
+        runtimeEvidence.add(e);
         if(Number.isFinite(e.ts)){firstTs=firstTs==null?e.ts:Math.min(firstTs,e.ts);lastTs=lastTs==null?e.ts:Math.max(lastTs,e.ts);}
         const t=performance.now();const p=compactVersionProjection(e);if(p)projected.push(p);
         const u=performance.now();projectionMs+=u-t;
@@ -1523,7 +1525,7 @@ async function readExportSnapshot(db, button, pseudonymize) {
     tx.onabort=()=>reject(cursorError||tx.error||new Error('Inspector export transaction aborted.'));
   });
   flushChunk();
-  return {projected,eventParts,firstTs,lastTs,scanned,timing:{cursorWallMs:performance.now()-started,projectionMs,sanitizeSerializeMs}};
+  return {projected,eventParts,firstTs,lastTs,scanned,runtimeEvidence:runtimeEvidence.finish(chrome.runtime.getManifest().version),timing:{cursorWallMs:performance.now()-started,projectionMs,sanitizeSerializeMs}};
 }
 
 function summarizeExportSnapshot({projected,firstTs,lastTs,scanned:total,retentionLimit=null}) {
@@ -5350,7 +5352,7 @@ async function exportJson() {
   let db=null;
   try {
     db = await openLocalDb();receipt.openDbWallMs=performance.now()-started;
-    const version = chrome.runtime.getManifest().version;receipt.inspectorVersion=version;
+    const version = chrome.runtime.getManifest().version;receipt.inspectorVersion=version;receipt.exporterVersion=SCIRuntimeVersion.EXPORTER_VERSION;
     const shareSafe = $('#shareSafeExport')?.checked === true;
     receipt.pseudonymized=shareSafe;
     const pseudonymize = shareSafe ? makeShareSafePseudonymizer() : x => x;
@@ -5375,7 +5377,7 @@ async function exportJson() {
     recentSample.length=0; // local copy only
     const meta = {
       exportPreparationTiming:{...receipt,outcome:'pre-compression',note:'Wall time; full export timing is available separately in the local viewer.'},
-      exportedAt: new Date().toISOString(), extension: 'SpicyChat Inspector', version, shareSafePseudonymized:shareSafe,
+      exportedAt: new Date().toISOString(), extension: 'SpicyChat Inspector', version, versionMeaning:'legacy installed manifest version at export, not recording producer', installedVersionAtExport:version, exporterVersion:SCIRuntimeVersion.EXPORTER_VERSION, recordingProducerVersion:snapshot.runtimeEvidence.recordingProducerVersion, runtimeVersionEvidence:snapshot.runtimeEvidence, shareSafePseudonymized:shareSafe,
       storedEvents: total,
       exportSnapshot:{method:"single-readonly-cursor",retainedEvents:total,serializedEvents:total,scope:"retained records only; not recording completeness"},
       note: 'Defense-in-depth sanitization is applied at capture/storage and again during export. Sensitive network payloads are metadata-only by default: chat text/history, persona text, account/profile fields, character-authoring text, Rulebook instructions/descriptions/labels, image uploads, third-party payloads, Lorebook entry content/keywords and native Memory text are redacted while diagnostic counts/IDs/status/model fields and fingerprints are retained where useful. Confirmed first-message render timing excludes unverified DOM signals. Export reads IndexedDB directly and uses gzip when supported. DOM batches retain aggregate counts but only a compact representative sample. Attribution is evidence-based.',

@@ -78,9 +78,9 @@ $('#checkInspectorBuild')?.addEventListener('click', async () => {
     if (!info?.ok) throw new Error(info?.error || 'Active tab has no responding Inspector content script.');
     const liveVersion = String(info.version || 'unknown');
     const liveBuild = String(info.contentBuildId || 'unavailable');
-    const match = liveVersion === manifestVersion;
+    const match = liveVersion === manifestVersion && liveBuild === `sci-content-${manifestVersion}-source-v1`;
     const bridgeState = String(info.bridgeState || 'not-reported');
-    const bridgeNote = bridgeState === 'ready' ? 'Page bridge responding' :
+    const bridgeNote = bridgeState === 'ready' ? (info.bridgeReportedVersion ? `Page bridge source v${info.bridgeReportedVersion}${info.bridgeReportedVersion===manifestVersion && info.bridgeReportedBuild===`sci-bridge-${manifestVersion}-source-v1` ? ' (build matches)' : ' (build differs — refresh tab)'}` : 'Page bridge responding; source build unknown') :
       bridgeState === 'waiting-document' ? 'Page bridge awaiting document; check after the page finishes loading' :
       bridgeState === 'script-loaded' || bridgeState === 'injected' ? 'Page bridge not confirmed yet; check again shortly' :
       bridgeState === 'not-injected' ? 'Page bridge not started (startup issue)' :
@@ -108,7 +108,7 @@ $('#checkInspectorBuild')?.addEventListener('click', async () => {
       (info.bridgeStartTrigger ? ` (${String(info.bridgeStartTrigger)})` : '') +
       (info.runtimeIdPresent === false ? ' · runtime.id absent' : '');
     if (result) result.textContent = `Installed v${manifestVersion} · Active tab v${liveVersion} · Build ${liveBuild}` +
-      (match ? ' (version matches)' : ' (version differs — refresh this SpicyChat tab)') +
+      (match ? ' (source build matches)' : ' (version/build differs — refresh this SpicyChat tab)') +
       ` · ${bridgeNote}${startInfo}${deliveryInfo}${storedInfo}${attemptInfo}`;
   } catch (error) {
     if (result) result.textContent = 'No matching Inspector script in this tab. Open/refresh a SpicyChat tab, then retry. ' +

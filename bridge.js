@@ -6,6 +6,8 @@
   const PAGE_ID = script?.dataset?.sciPageId || 'unknown';
   let historicalResearchEnabled=script?.dataset?.sciHistoricalResearch!=='off';
   const SOURCE = 'SPICYCHAT_INSPECTOR_BRIDGE';
+  const BRIDGE_VERSION = '0.1.28';
+  const BRIDGE_BUILD = 'sci-bridge-0.1.28-source-v1';
   const MAX_BODY = 200000;
   const PREVIEW_BODY = 14000;
   let requestSeq = 0;
@@ -209,7 +211,7 @@
   function emit(event) {
     const ts = Date.now();
     const requestStart = /^(?:fetch|xhr)-request$/.test(event.subtype||'') ? {requestStartedAt: ts} : {};
-    window.postMessage({ source: SOURCE, pageId: PAGE_ID, event: sanitize(scrubNativeMemoryEvent({ ...event, ...requestStart, ts })) }, '*');
+    window.postMessage({ source: SOURCE, pageId: PAGE_ID, event: sanitize(scrubNativeMemoryEvent({ ...event, ...requestStart, ts, bridgeProducerVersion: BRIDGE_VERSION, bridgeProducerBuild: BRIDGE_BUILD })) }, '*');
     return ts;
   }
 

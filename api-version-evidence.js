@@ -3,7 +3,8 @@
   'use strict';
   const $=id=>document.getElementById(id),read=$('api-read'),select=$('api-header'),download=$('api-download'),status=$('api-status'),quality=$('api-quality'),preview=$('api-preview');
   let sample=null,manifest=null,busy=false;
-  function reset(){sample=null;manifest=null;select.replaceChildren(new Option('Read evidence first',''));select.disabled=true;download.disabled=true;quality.textContent='';preview.textContent='';}
+  const draftEl=$('api-draft');
+  function reset(){draftEl.textContent='';sample=null;manifest=null;select.replaceChildren(new Option('Read evidence first',''));select.disabled=true;download.disabled=true;quality.textContent='';preview.textContent='';}
   function render(){
     manifest=null;download.disabled=true;preview.textContent='';
     if(!sample||!select.value)return;
@@ -24,6 +25,7 @@
         req.onsuccess=()=>resolve(req.result);
       });
       const collector=SCIApiVersions.createCollector();
+      let draft=SCIApiVersionDraft.createCollector(),draftError=null;
       await new Promise((resolve,reject)=>{
         const tx=db.transaction('events','readonly'),store=tx.objectStore('events');
         let error=null,scanned=0;
@@ -33,13 +35,14 @@
         const requests=indexed?['network','lifecycle'].map(type=>store.index('type').openCursor(IDBKeyRange.only(type))):[store.openCursor()];
         for(const request of requests){
           request.onsuccess=()=>{
-            try{const cursor=request.result;if(!cursor)return;collector.add(cursor.value);if(++scanned%2000===0)status.textContent=`Reading ${scanned.toLocaleString()} relevant retained records…`;cursor.continue();}
+            try{const cursor=request.result;if(!cursor)return;collector.add(cursor.value);if(draft)try{draft.add(cursor.value);}catch(e){draftError=e.message;draft=null;}if(++scanned%2000===0)status.textContent=`Reading ${scanned.toLocaleString()} relevant retained records…`;cursor.continue();}
             catch(e){error=e;tx.abort();}
           };
           request.onerror=()=>reject(new Error('Could not read retained evidence.'));
         }
         tx.oncomplete=resolve;tx.onabort=tx.onerror=()=>reject(error||new Error('Retained evidence read interrupted.'));
       });
+      try{draftEl.textContent=draft?JSON.stringify(draft.finish(SCIRuntimeVersion.EXPORTER_VERSION),null,2):draftError;}catch(e){draftEl.textContent=e.message;}
       return collector.finish();
     }finally{if(db)db.close();}
   }

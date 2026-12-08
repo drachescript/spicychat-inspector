@@ -1,3 +1,10 @@
+## 0.1.28
+- Separate installed/exporter version from source-stamped recording producer evidence in ordinary diagnostic exports. Preserve legacy export version and page-start reports as separately labeled evidence; old or mixed producers remain unknown. Add explicit content/bridge source builds and expose the Driver heartbeat build alongside its existing version. No extra heartbeat or polling.
+- Add a manual, local preview of the proposed expanded API version research companion: exact request/response version pairs, header quality, response identity accounting, retained observation bounds, HTTP status and response-duration distributions. Keep the existing v1 module and download contract unchanged. Companion export/import remains unapproved pending Archive review.
+- All new research uses the existing retained passive observations and read-only snapshot. No native requests, additional generations, permissions or automatic publication.
+- Round all draft API response-duration statistics consistently to 0.001 ms after calculation; retain raw duration conflict detection and empty-sample nulls.
+- Clarify v1-compatible malformed-only header classification and enforce compact UTF-8 serialization with a 256 KiB inclusive byte limit for the draft companion. Keep the companion preview-only and v1 exports unchanged.
+
 ## 0.1.27
 - Correct the content runtime and Driver-support probe version/build stamps to match the released manifest. Older retained records are not relabeled.
 - Recognize the observed Lyra engine and two known requested-model aliases under the existing conservative identifier rules. Match late response request metadata only by exact native route, tab, document, transport, request ID and start time; conflicts remain unknown. Raw responses and incomplete observations remain separate.

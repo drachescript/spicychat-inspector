@@ -1,8 +1,8 @@
 (() => {
   // Static source stamp: never call the runtime manifest API from an injected
   // page script. The runtime API can disappear after a hot extension reload.
-  const INSPECTOR_VERSION = '0.1.27';
-  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.27-20261207-r2';
+  const INSPECTOR_VERSION = '0.1.28';
+  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.28-source-v1';
   const PAGE_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   // The main collector and the additive Driver-support probe are two IIFEs in
   // the same content-script world. Link their shutdowns by this *instance-local*
@@ -782,6 +782,7 @@ function inspectorRedactUrlsInText(value) {
 
   function queuePayload(payload) {
     if (!contextAvailable()) return;
+    payload = {...payload, recordingProducerVersion: INSPECTOR_VERSION, recordingProducerBuild: INSPECTOR_CONTENT_BUILD};
     noteInspectorEventRate();
     if (isCriticalInspectorEvent(payload)) {
       flushEventQueue();
@@ -1364,6 +1365,8 @@ function quotaGenerationMetadata(v){
         const combined = {
           ...req,
           ...event,
+          bridgeProducerVersion: event.bridgeProducerVersion || null,
+          bridgeProducerBuild: event.bridgeProducerBuild || null,
           body: event.body,
           headers: event.headers,
           requestBody: req.body,
@@ -1400,6 +1403,7 @@ function quotaGenerationMetadata(v){
   let bridgeLoadedAt = 0;
   let bridgeAckAt = 0;
   let bridgeHealthTimer = null;
+  let bridgeReportedVersion = null, bridgeReportedBuild = null;
   let bridgeStartTrigger = null;
   let bridgeAttemptCount = 0;
   let bootstrapState = 'waiting-settings';
@@ -3499,6 +3503,9 @@ function quotaGenerationMetadata(v){
       if (settings?.sct) { try { globalThis.SCI_SCT_CAPTURE?.bridge(rawBridgeEvent); } catch (_) {} }
       if (rawBridgeEvent.type === 'lifecycle' &&
           (rawBridgeEvent.subtype === 'bridge-installed' || rawBridgeEvent.subtype === 'bridge-pong')) {
+        const v=rawBridgeEvent.bridgeProducerVersion,b=rawBridgeEvent.bridgeProducerBuild;
+        if(typeof v==='string' && /^\d{1,5}\.\d{1,5}\.\d{1,5}$/.exec(v)?.[0]===v && b===`sci-bridge-${v}-source-v1`){bridgeReportedVersion=v;bridgeReportedBuild=b;}
+        else {bridgeReportedVersion=null;bridgeReportedBuild=null;}
         noteBridgeReady(rawBridgeEvent.subtype);
       }
       if (!settings?.recording) return;
@@ -3651,7 +3658,7 @@ function quotaGenerationMetadata(v){
       if (!bridgeAckAt && bridgeLoadedAt) requestBridge('ping');
       sendResponse({ ok: true, version: INSPECTOR_VERSION, contentBuildId: INSPECTOR_CONTENT_BUILD,
         pageInstanceId: INSPECTOR_SESSION_ID, contextActive: contextAvailable(),
-        recording: !!settings?.recording, bridgeState, bridgeStartTrigger,
+        recording: !!settings?.recording, bridgeState, bridgeReportedVersion, bridgeReportedBuild, bridgeStartTrigger,
         bridgeAttemptCount, bridgeScriptLoaded: !!bridgeLoadedAt,
         bridgeLastAckAgeMs: bridgeAckAt ? Date.now() - bridgeAckAt : null,
         runtimeIdPresent: !!chrome?.runtime?.id, startupPhase: bootstrapState,
@@ -3876,6 +3883,7 @@ function quotaGenerationMetadata(v){
     ready: 'data-sci-inspector-ready',
     recording: 'data-sci-inspector-recording',
     version: 'data-sci-inspector-version',
+    build: 'data-sci-inspector-build',
     heartbeat: 'data-sci-inspector-heartbeat',
     heartbeatSeq: 'data-sci-inspector-heartbeat-seq',
     instance: 'data-sci-inspector-instance',
@@ -3913,8 +3921,8 @@ function quotaGenerationMetadata(v){
   })();
   // Share the main collector's immutable source stamp; do not access runtime
   // manifest APIs from the Driver-support content-script probe.
-  const inspectorVersion = contentLifetime?.version || '0.1.27';
-  const inspectorBuildId = contentLifetime?.buildId || 'sci-content-0.1.27-20261207-r2';
+  const inspectorVersion = contentLifetime?.version || null;
+  const inspectorBuildId = contentLifetime?.buildId || null;
 
   function stopStaleHeartbeat() {
     if (stopped) return;
@@ -3942,7 +3950,7 @@ function quotaGenerationMetadata(v){
   }
 
   function liveExtensionContext() {
-    if (stopped) return false;
+    if (stopped || !inspectorVersion || !inspectorBuildId) return false;
     try {
       // Do not call getManifest() or any runtime method from the 5-second
       // heartbeat. After an extension reload, Chrome can remove runtime or
@@ -4054,6 +4062,7 @@ function quotaGenerationMetadata(v){
     setAttr(ATTR.ready, '1');
     setAttr(ATTR.recording, recording ? '1' : '0');
     setAttr(ATTR.version, inspectorVersion);
+    setAttr(ATTR.build, inspectorBuildId);
     setAttr(ATTR.heartbeat, now);
     setAttr(ATTR.heartbeatSeq, ++heartbeatSeq);
     setAttr(ATTR.instance, instanceId);
@@ -4077,7 +4086,8 @@ function quotaGenerationMetadata(v){
           ts: event.ts || Date.now(),
           url: location.href,
           pageUrl: location.href,
-          inspectorAddon: 'driver-support-v2'
+          inspectorAddon: 'driver-support-v2',
+          recordingProducerVersion: inspectorVersion, recordingProducerBuild: inspectorBuildId
         }
       }, () => {
         try {
