@@ -1,3 +1,7 @@
+## 0.1.29
+- Activate the Archive-approved, manually initiated expanded API version companion JSON download using the finalized contract identifiers. Download the exact compact UTF-8 serialization (inclusive 256 KiB limit); reject empty, invalid or oversized reports. Preserve the existing v1 exporter and approved research aggregation unchanged.
+- Synchronize installed, content, bridge, exporter and displayed version stamps to 0.1.29. Preserve historical producer evidence. No additional requests, generations, polling, uploads or automatic publication.
+
 ## 0.1.28
 - Separate installed/exporter version from source-stamped recording producer evidence in ordinary diagnostic exports. Preserve legacy export version and page-start reports as separately labeled evidence; old or mixed producers remain unknown. Add explicit content/bridge source builds and expose the Driver heartbeat build alongside its existing version. No extra heartbeat or polling.
 - Add a manual, local preview of the proposed expanded API version research companion: exact request/response version pairs, header quality, response identity accounting, retained observation bounds, HTTP status and response-duration distributions. Keep the existing v1 module and download contract unchanged. Companion export/import remains unapproved pending Archive review.
