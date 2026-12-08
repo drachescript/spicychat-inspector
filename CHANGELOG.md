@@ -1,3 +1,13 @@
+## 0.1.30
+- Count committed automatic retention pruning transactionally from upgrade/clear onward; historical deletions remain unknown. Keep the existing cap, marker preservation and cleanup cadence. Include tracking bounds in the same readonly export snapshot.
+- Reuse bounded pure export field-name privacy rules without caching payload values; keep event bytes and all existing privacy rules unchanged.
+- Report bounded, source-stamped content/bridge, content/receipt manifest, content/receiver source and receiver/manifest version mismatch counts, pair intervals and missing evidence. New ordinary received events carry a receiver source stamp; historical producer attribution and approved API companion semantics remain unchanged.
+- Add structured Counter maintenance completion cohorts by dispatch visibility and missing-phase accounting, preserving the original completion-visibility view and independent verification.
+- Correlate generation final DOM checks by exact tab/document/request/response timestamp and report missing, conflicting and late results separately. Preserve the 8-second response timing window and do not infer visible paint.
+- Reuse existing full-recording summary calculations instead of rerunning listing refill, generation rendering, recent performance, page hotspots, pressure growth and lag-spike counting. Distinguish compact projection and UI sample omissions from unknown historical pruning; no retention limit change.
+- Fix viewer refresh at the retention cap: check the newest insertion key alongside the count and load changed samples from a single readonly transaction. Existing refresh cadence is unchanged.
+- Synchronize authorized version 0.1.30 stamps. No additional capture scheduling, native requests, generation attempts, uploads or automatic publication.
+
 ## 0.1.29
 - Activate the Archive-approved, manually initiated expanded API version companion JSON download using the finalized contract identifiers. Download the exact compact UTF-8 serialization (inclusive 256 KiB limit); reject empty, invalid or oversized reports. Preserve the existing v1 exporter and approved research aggregation unchanged.
 - Synchronize installed, content, bridge, exporter and displayed version stamps to 0.1.29. Preserve historical producer evidence. No additional requests, generations, polling, uploads or automatic publication.

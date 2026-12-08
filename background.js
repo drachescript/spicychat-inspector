@@ -94,8 +94,13 @@ const SCI_MAINTENANCE = (() => {
     // A verified count cannot exceed unconflicted completions with independent
     // same-tab departure, new document and exact next-number readiness evidence.
     const verified=independent.length;
-    const byVisibility={};for(const v of ['visible','hidden','unknown']){const list=a.cleanCompleted.filter(e=>(e.visibility??'unknown')===v),paired=list.filter(e=>e.before&&e.after);const med=xs=>{const n=xs.filter(x=>typeof x==='number').sort((a,b)=>a-b);return n.length?(n[(n.length-1)>>1]+n[n.length>>1])/2:null;};const metrics={};for(const k of Object.keys(pressure).filter(k=>!['hidden','focused','domSampleAt'].includes(k))){const p=paired.filter(e=>typeof e.before[k]==='number'&&typeof e.after[k]==='number');metrics[k]={pairs:p.length,medianBefore:med(p.map(e=>e.before[k])),medianAfter:med(p.map(e=>e.after[k]))};}byVisibility[v]={producerCompletions:list.length,pairedPressure:metrics,medianReservationToReadyMs:med(list.map(e=>e.timing?.reloadToReadyMs)),medianReservationToSettleMs:med(list.map(e=>e.timing?.navigationToSettleMs))};}
-    const cap=bounds?.retentionLimit,retained=bounds?.retainedEvents;const sampleTruncated=bounds?.scope==='ui-sample'&&typeof retained==='number'&&retained>events.length;return {...a.summary,truncated:sampleTruncated?true:null,verifiedCompletions:verified,wireObservations:observations.length,invalidWireObservations:invalid+a.invalid,duplicateRepresentations:a.duplicates,producerOperations:a.ops.size,phaseObservations:a.phaseCounts,unconflictedProducerCompletions:a.cleanCompleted.length,exactLegacyCoemissions,ambiguousReceiverScopes,unscopedLegacyAttempts:unscopedLegacy,byVisibility,coverage:{scope:bounds?.scope||'retained-input',retainedEvents:retained??null,retentionLimit:cap??null,possibleEviction:typeof cap==='number'&&typeof retained==='number'?retained>=cap:null,missingPhases:'unknown',note:'Retained observations only; earlier conflicts may have been evicted. Dispatch count is one per producer dispatch identity plus unmatched exact legacy tuples; unscoped legacy attempts are reported separately. Null truncation means past eviction cannot be established from the retained rows. Producer completion is not independent navigation proof. Timing is reservation-relative; visibility is source phase visibility, not sample visibility.'}};
+    const completionGroups=(visibilityFor)=>{const groups={};for(const v of ['visible','hidden','unknown']){const list=a.cleanCompleted.filter(e=>visibilityFor(e)===v),paired=list.filter(e=>e.before&&e.after);const med=xs=>{const n=xs.filter(x=>typeof x==='number').sort((a,b)=>a-b);return n.length?(n[(n.length-1)>>1]+n[n.length>>1])/2:null;};const metrics={};for(const k of Object.keys(pressure).filter(k=>!['hidden','focused','domSampleAt'].includes(k))){const p=paired.filter(e=>typeof e.before[k]==='number'&&typeof e.after[k]==='number');metrics[k]={pairs:p.length,medianBefore:med(p.map(e=>e.before[k])),medianAfter:med(p.map(e=>e.after[k]))};}groups[v]={producerCompletions:list.length,pairedPressure:metrics,medianReservationToReadyMs:med(list.map(e=>e.timing?.reloadToReadyMs)),medianReservationToSettleMs:med(list.map(e=>e.timing?.navigationToSettleMs))};}return groups;};
+    const byVisibility=completionGroups(e=>e.visibility??'unknown');
+    // Do not use completion visibility as a substitute for dispatch visibility.
+    const byDispatchVisibility=completionGroups(e=>{const op=a.ops.get(e.maintenanceId),set=op?.phases.get('dispatched');if(op?.conflict||set?.size!==1)return 'unknown';const row=a.ids.get([...set][0]);if(row?.variants.size!==1)return 'unknown';const d=row.variants.values().next().value;const ds=oneScope(receiptScopes.get(JSON.stringify(d))),cs=oneScope(receiptScopes.get(JSON.stringify(e)));return ds&&cs&&JSON.parse(ds)[0]===JSON.parse(cs)[0]&&d.observedAt<=e.observedAt?d.visibility??'unknown':'unknown';});
+    const phaseCoverage={cleanOperations:0,conflictingOperations:0,completeTriples:0,missingReservation:0,missingDispatch:0,missingTerminal:0};
+    for(const op of a.ops.values()){if(op.conflict){phaseCoverage.conflictingOperations++;continue;}phaseCoverage.cleanOperations++;const r=op.phases.has('reserved'),d=op.phases.has('dispatched'),t=op.phases.has('completed')||op.phases.has('cancelled');if(r&&d&&t)phaseCoverage.completeTriples++;if(!r)phaseCoverage.missingReservation++;if(!d)phaseCoverage.missingDispatch++;if(!t)phaseCoverage.missingTerminal++;}
+    const cap=bounds?.retentionLimit,retained=bounds?.retainedEvents;const sampleTruncated=bounds?.scope==='ui-sample'&&typeof retained==='number'&&retained>events.length;return {...a.summary,truncated:sampleTruncated?true:null,verifiedCompletions:verified,wireObservations:observations.length,invalidWireObservations:invalid+a.invalid,duplicateRepresentations:a.duplicates,producerOperations:a.ops.size,phaseObservations:a.phaseCounts,unconflictedProducerCompletions:a.cleanCompleted.length,exactLegacyCoemissions,ambiguousReceiverScopes,unscopedLegacyAttempts:unscopedLegacy,byVisibility,byDispatchVisibility,phaseCoverage,coverage:{scope:bounds?.scope||'retained-input',retainedEvents:retained??null,retentionLimit:cap??null,possibleEviction:typeof cap==='number'&&typeof retained==='number'?retained>=cap:null,missingPhases:'unknown',note:'Retained observations only; earlier conflicts may have been evicted. Dispatch count is one per producer dispatch identity plus unmatched exact legacy tuples; unscoped legacy attempts are reported separately. Null truncation means past eviction cannot be established from the retained rows. Producer completion is not independent navigation proof. Timing is reservation-relative; visibility is source phase visibility, not sample visibility.'}};
   }
   return {SCHEMA,SOURCE,canonicalEvent,receive,validate,withinBytes,aggregate,aliasEvent,retainedProjection,report};
 })();
@@ -759,9 +764,19 @@ if(typeof module==='object'&&module.exports)module.exports=SCI_MAINTENANCE;
 
 // END GENERATED SCT BACKGROUND MODULES
 
+const RECEIVER_VERSION = '0.1.30';
+const RECEIVER_BUILD = 'sci-receiver-0.1.30-source-v1';
 const DB_NAME = 'spicychat-inspector';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE = 'events';
+const RETENTION_STORE = 'retentionAccounting';
+const RETENTION_KEY = 'current';
+function newRetentionAccounting(completeSinceClear, now=Date.now()) {
+  return {schemaVersion:1, trackingStartedAt:now, completeSinceClear, prunedEvents:0, lastPrunedAt:null};
+}
+function validRetentionAccounting(v) {
+  return v?.schemaVersion===1 && Number.isSafeInteger(v.trackingStartedAt) && v.trackingStartedAt>0 && v.trackingStartedAt<=253402300799999 && typeof v.completeSinceClear==='boolean' && Number.isSafeInteger(v.prunedEvents) && v.prunedEvents>=0 && (v.lastPrunedAt===null ? v.prunedEvents===0 : v.prunedEvents>0 && Number.isSafeInteger(v.lastPrunedAt) && v.lastPrunedAt>=v.trackingStartedAt&&v.lastPrunedAt<=253402300799999);
+}
 const SETTINGS_KEY = 'sci_settings';
 const MIGRATION_KEY = 'sci_redaction_migrated_008';
 const SETTINGS_MIGRATION_KEY = 'sci_settings_migrated_004';
@@ -1934,8 +1949,14 @@ function openDb() {
   if (dbPromise) return dbPromise;
   dbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
+    let abandoned=false;
+    req.onupgradeneeded = event => {
+      if(abandoned){req.transaction.abort();return;}
       const db = req.result;
+      if (!db.objectStoreNames.contains(RETENTION_STORE)) {
+        const accounting=db.createObjectStore(RETENTION_STORE);
+        accounting.put(newRetentionAccounting(event.oldVersion===0),RETENTION_KEY);
+      }
       let store;
       if (!db.objectStoreNames.contains(STORE)) {
         store = db.createObjectStore(STORE, { keyPath: 'id', autoIncrement: true });
@@ -1949,6 +1970,7 @@ function openDb() {
     };
     req.onsuccess = () => {
       const db = req.result;
+      if(abandoned){db.close();return;}
       db.onversionchange = () => {
         try { db.close(); } catch (_) {}
         dbPromise = null;
@@ -1956,10 +1978,9 @@ function openDb() {
       resolve(db);
     };
     req.onerror = () => {
-      dbPromise = null;
-      reject(req.error);
+      if(!abandoned){dbPromise=null;reject(req.error);}
     };
-    req.onblocked = () => {};
+    req.onblocked = () => {abandoned=true;dbPromise=null;reject(new Error('Inspector database upgrade blocked by an older page; close Inspector pages and retry.'));};
   });
   return dbPromise;
 }
@@ -2038,30 +2059,40 @@ function runCleanupSingleFlight(maxEvents) {
 }
 
 async function cleanupOldEvents(maxEvents) {
-  const db = await openDb();
-  const total = await new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE, 'readonly');
-    const req = tx.objectStore(STORE).count();
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
-  if (total <= maxEvents) return;
-  const toDelete = total - maxEvents;
-  await new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE, 'readwrite');
-    const store = tx.objectStore(STORE);
-    const req = store.openCursor();
-    let deleted = 0;
-    req.onsuccess = () => {
-      const cursor = req.result;
-      if (!cursor || deleted >= toDelete) return;
-      const e = cursor.value || {};
-      const preserve = e.type === 'marker' || e.pinned === true || (e.type === 'state' && e.reason === 'marker');
-      if (!preserve) { cursor.delete(); deleted++; }
-      cursor.continue();
+  if(!Number.isSafeInteger(maxEvents)||maxEvents<0)return;
+  const db=await openDb();
+  // Count, deletion and accounting share one write transaction. A failed or
+  // aborted prune cannot advance the ledger, and clear cannot interleave.
+  await new Promise((resolve,reject)=>{
+    const tx=db.transaction([STORE,RETENTION_STORE],'readwrite');
+    const store=tx.objectStore(STORE), accounting=tx.objectStore(RETENTION_STORE);
+    const count=store.count();
+    count.onsuccess=()=>{
+      const toDelete=count.result-maxEvents;
+      if(toDelete<=0)return;
+      const read=accounting.get(RETENTION_KEY);
+      read.onsuccess=()=>{
+        const prior=validRetentionAccounting(read.result)?read.result:newRetentionAccounting(false);
+        let deleted=0;
+        const req=store.openCursor();
+        const finish=()=>{
+          if(!deleted)return;
+          const total=prior.prunedEvents+deleted;
+          if(!Number.isSafeInteger(total)){tx.abort();return;}
+          accounting.put({...prior,prunedEvents:total,lastPrunedAt:Math.max(Date.now(),prior.trackingStartedAt,prior.lastPrunedAt??0)},RETENTION_KEY);
+        };
+        req.onsuccess=()=>{
+          const cursor=req.result;
+          if(!cursor||deleted>=toDelete){finish();return;}
+          const e=cursor.value||{};
+          if(e.type==='marker'||e.pinned===true||(e.type==='state'&&e.reason==='marker')){cursor.continue();return;}
+          const removal=cursor.delete();
+          removal.onsuccess=()=>{deleted++;if(deleted>=toDelete)finish();else cursor.continue();};
+        };
+      };
     };
-    tx.oncomplete = resolve;
-    tx.onerror = () => reject(tx.error);
+    tx.oncomplete=resolve;
+    tx.onerror=tx.onabort=()=>reject(tx.error||new Error('Inspector retention transaction aborted.'));
   });
 }
 
@@ -2097,10 +2128,11 @@ async function getEventCount() {
 async function clearEvents() {
   const db = await openDb();
   await new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE, 'readwrite');
+    const tx = db.transaction([STORE,RETENTION_STORE], 'readwrite');
     tx.objectStore(STORE).clear();
+    tx.objectStore(RETENTION_STORE).put(newRetentionAccounting(true),RETENTION_KEY);
     tx.oncomplete = resolve;
-    tx.onerror = () => reject(tx.error);
+    tx.onerror = tx.onabort = () => reject(tx.error||new Error('Inspector clear transaction aborted.'));
   });
   eventsSinceCleanup = 0;
   lastCleanupAt = Date.now();
@@ -2583,6 +2615,10 @@ async function prepareIncomingEvent(rawEvent, sender) {
     url: rawEvent?.url || sender.tab?.url || ''
   };
   delete event.installedVersionAtReceipt;
+  delete event.receiverProducerVersion;
+  delete event.receiverProducerBuild;
+  event.receiverProducerVersion = RECEIVER_VERSION;
+  event.receiverProducerBuild = RECEIVER_BUILD;
   if (typeof event.recordingProducerVersion === "string" && /^\d{1,5}\.\d{1,5}\.\d{1,5}$/.exec(event.recordingProducerVersion)?.[0] === event.recordingProducerVersion && event.recordingProducerBuild === `sci-content-${event.recordingProducerVersion}-source-v1`) {
     event.installedVersionAtReceipt = chrome.runtime.getManifest().version;
   } else { delete event.recordingProducerVersion; delete event.recordingProducerBuild; }

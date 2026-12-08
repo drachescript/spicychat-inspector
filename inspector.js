@@ -1,5 +1,5 @@
 const $ = s => document.querySelector(s);
-let allEvents = [], filtered = [], selectedId = null, storedTotal = 0;
+let allEvents = [], filtered = [], selectedId = null, storedTotal = 0, viewerRetentionAccounting=null;
 const INTEREST_RE = /(sfw|nsfw|safe|safety|moder|filter|restrict|flag|feature|experiment|model|engine|provider|token|context|prompt|memory|lore|generation|temperature|preset|queue|rate|limit|image|warning|blocked|error|slow|performance)/i;
 const PRIVATE_IDENTIFIER_KEY_RE = /^(?:x)?(?:guestuserid|guestid|userid|visitorid|deviceid|clientid|anonymousid|anonid|installationid|installid|fingerprintid)$/;
 function isPrivateIdentifierKey(k) { return PRIVATE_IDENTIFIER_KEY_RE.test(String(k || '').replace(/[-_]/g, '').toLowerCase()); }
@@ -444,32 +444,43 @@ function buildMessageRemountPressure(events) {
 
 function buildGenerationRenderDiagnostics(events, windowMs = 8000) {
   const byPage = new Map();
+  const pageScope=e=>Number.isSafeInteger(e?.tabId)&&e.tabId>=0&&typeof e.pageId==='string'&&e.pageId&&e.pageId!=='unknown'?JSON.stringify([e.tabId,e.pageId]):null;
+  const responseAnchor=e=>Number.isFinite(e.responseReceivedAt)?e.responseReceivedAt:eventTs(e);
+  const requestKey=(e,id,anchor)=>{const page=pageScope(e);return page&&typeof id==='string'&&id&&Number.isFinite(anchor)&&anchor>0?JSON.stringify([page,id,anchor]):null;};
   for (const e of events) {
-    if (!e.pageId) continue;
-    const arr = byPage.get(e.pageId) || [];
-    arr.push(e); byPage.set(e.pageId, arr);
+    const key=pageScope(e);if(!key)continue;
+    const arr = byPage.get(key) || [];
+    arr.push(e); byPage.set(key, arr);
   }
   for (const arr of byPage.values()) arr.sort((a,b)=>eventTs(a)-eventTs(b));
   const generations = events.filter(isChatSuccessResponse).slice().sort((a,b)=>eventTs(a)-eventTs(b));
-  // The 8s follow-up timer can fire later than the analysis window, especially
-  // in throttled/hidden tabs. Join the result by request ID, not by timestamp.
-  const domMatchByRequest=new Map();
+  // Exact tab/document/request/response-anchor correlation. The 8s final check
+  // can be late; never force its timestamp into the rendering timing window.
+  const responseCounts=new Map(),domMatchByRequest=new Map();let finalMarkerRows=0,unscopedFinalMarkerRows=0,invalidFinalMarkerTimeRows=0;
+  for(const g of generations){const k=requestKey(g,g.requestId,responseAnchor(g));if(k)responseCounts.set(k,(responseCounts.get(k)||0)+1);}
   for(const e of events){
-    if(e.type==='performance'&&e.subtype==='generation-dom-match-result'&&e.relatedRequestId){
-      domMatchByRequest.set(`${e.pageId||''}|${e.relatedRequestId}`,e);
-    }
+    if(e.type!=='performance'||e.subtype!=='generation-dom-match-result')continue;
+    finalMarkerRows++;const k=requestKey(e,e.relatedRequestId,e.generationResponseTs);if(!k){unscopedFinalMarkerRows++;continue;}if(!Number.isFinite(e.ts)||e.ts<e.generationResponseTs){invalidFinalMarkerTimeRows++;continue;}
+    // Compare only evidence used by the report. Identical repeated rows count
+    // once; disagreeing outcomes, coverage or observed times remain ambiguous.
+    const signature=JSON.stringify([e.ts,e.status,e.reason,e.hasReplyId===true,e.priorDomMutationCount||0,e.lateCheck===true,e.coverageLimited===true,e.exactReplyPresentAtResponse===true,e.postResponseMessageMutationCount||0,e.signalConfidence]);
+    let group=domMatchByRequest.get(k);if(!group){group={row:e,signature,count:0,conflict:false};domMatchByRequest.set(k,group);}group.count++;if(group.signature!==signature)group.conflict=true;
   }
   const rows = [];
   for (const g of generations) {
-    const responseTs = Number.isFinite(g.responseReceivedAt) ? g.responseReceivedAt : eventTs(g);
-    const arr = byPage.get(g.pageId) || [];
+    const responseTs = responseAnchor(g);
+    const key=requestKey(g,g.requestId,responseTs),unique=key!==null&&responseCounts.get(key)===1;
+    const group=key===null?null:domMatchByRequest.get(key);
+    const finalResultStatus=!key?'unscoped-response':!unique?'ambiguous-response':group?.conflict?'conflicting-final-results':group?'matched':'not-retained';
+    const matchingSignal=e=>unique&&requestKey(e,e.relatedRequestId,e.generationResponseTs)===key;
+    const arr = byPage.get(pageScope(g)) || [];
     const win = rangeForSorted(arr, responseTs, responseTs + windowMs);
     const dom = win.filter(e => e.type === 'dom' && e.subtype === 'mutation-batch');
     const lts = win.filter(e => e.type === 'performance' && e.subtype === 'long-task');
     const loafs = win.filter(e => e.type === 'performance' && e.subtype === 'long-animation-frame');
-    const renderSignal = win.find(e => e.type === 'performance' && e.subtype === 'generation-response-dom-signal' && (!g.requestId || e.relatedRequestId === g.requestId));
-    const textSignal = win.find(e=>e.type==='performance' && e.subtype==='generation-reply-text-observed' && g.requestId && e.relatedRequestId===g.requestId);
-    const domMatchResult = g.requestId ? domMatchByRequest.get(`${g.pageId||''}|${g.requestId}`) : null;
+    const renderSignal = win.find(e => e.type === 'performance' && e.subtype === 'generation-response-dom-signal' && matchingSignal(e));
+    const textSignal = win.find(e=>e.type==='performance' && e.subtype==='generation-reply-text-observed' && matchingSignal(e));
+    const domMatchResult = finalResultStatus==='matched'?group.row:null;
     const legacyFirstMessage = win.find(e => e.type === 'performance' && e.subtype === 'generation-first-message-dom' && (!g.requestId || e.relatedRequestId === g.requestId));
     const firstDom = dom[0] || null;
     const pressures = win.filter(e => e.type === 'performance' && e.subtype === 'page-pressure' && (!g.requestId || e.relatedRequestId === g.requestId));
@@ -499,6 +510,7 @@ function buildGenerationRenderDiagnostics(events, windowMs = 8000) {
       replyTextObservedMs:textSignal && textSignal.phase!=='already-present-at-response' ? (Number(textSignal.latencyMs)||0) : null,
       replyTextChars:textSignal?.textChars??null,
       paintConfirmed:false,
+      finalResultStatus, finalResultOutsideWindow:!!domMatchResult&&eventTs(domMatchResult)>responseTs+windowMs,
       domMatchStatus:domMatchResult?.status || 'not-recorded',
       domMatchReason:domMatchResult?.reason || (renderSignal?'signal-without-final-check':'not-recorded'),
       domMatchHasReplyId:domMatchResult?.hasReplyId === true,
@@ -573,6 +585,7 @@ function buildGenerationRenderDiagnostics(events, windowMs = 8000) {
   }).filter(Boolean);
   return {
     windowMs, count:rows.length,
+    finalResultCoverage:{responseRows:rows.length,matched:rows.filter(x=>x.finalResultStatus==='matched').length,notRetained:rows.filter(x=>x.finalResultStatus==='not-retained').length,unscopedResponses:rows.filter(x=>x.finalResultStatus==='unscoped-response').length,ambiguousResponses:rows.filter(x=>x.finalResultStatus==='ambiguous-response').length,conflictingFinalResults:rows.filter(x=>x.finalResultStatus==='conflicting-final-results').length,matchedOutsideWindow:rows.filter(x=>x.finalResultOutsideWindow).length,retainedFinalMarkerRows:finalMarkerRows,unscopedFinalMarkerRows,invalidFinalMarkerTimeRows,unmatchedFinalMarkerRows:[...domMatchByRequest].reduce((n,[key,g])=>n+(responseCounts.has(key)?0:g.count),0),note:'Exact tab/document/request/response timestamp join; response rows are not unique-generation counts. A missing final marker is not a failed render; late checks remain separate from the 8-second timing window.'},
     avgLongTaskMs:rows.length?Math.round(lt.reduce((a,b)=>a+b,0)/rows.length*10)/10:0,
     medianLongTaskMs:Math.round(median(lt)*10)/10,
     p95LongTaskMs:Math.round(percentile(lt,0.95)*10)/10,
@@ -1433,7 +1446,7 @@ function compactVersionProjection(e) {
   if (e.type === 'performance' && e.subtype === 'resource-timing-buffer-full') return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.url, configuredSize:e.configuredSize, resourceEntries:e.resourceEntries, clearAttempted:e.clearAttempted, cleared:e.cleared, clearError:e.clearError, occurrence:e.occurrence, suppressedSinceLast:e.suppressedSinceLast };
   if (e.type === 'dom' && e.subtype === 'mutation-batch') return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.url, stats:{ totalMutations:e.stats?.totalMutations||0, qolRelated:e.stats?.qolRelated||0, qolOwned:e.stats?.qolOwned||0, noOp:e.stats?.noOp||0, researchStatusMutations:e.stats?.researchStatusMutations||0, messageNodesAdded:e.stats?.messageNodesAdded||0, messageNodesRemoved:e.stats?.messageNodesRemoved||0, mountedMessages:e.stats?.mountedMessages, observerCallbacks:e.stats?.observerCallbacks, inspectorObserverMs:e.stats?.inspectorObserverMs, inspectorObserverWallMs:e.stats?.inspectorObserverWallMs, observerTimingContaminatedCallbacks:e.stats?.observerTimingContaminatedCallbacks||0, observerTimingContaminatedWallMs:e.stats?.observerTimingContaminatedWallMs, inspectorFlushMs:e.stats?.inspectorFlushMs, largeDomMode:e.stats?.largeDomMode===true, fastModeUsed:e.stats?.fastModeUsed===true, fastModeCallbacks:e.stats?.fastModeCallbacks||0, fastModeMutations:e.stats?.fastModeMutations||0, budgetSkippedMutationRecords:e.stats?.budgetSkippedMutationRecords, budgetExceededCallbacks:e.stats?.budgetExceededCallbacks||0, recordLimitCallbacks:e.stats?.recordLimitCallbacks||0, fastModeReasons:(e.stats?.fastModeReasons||[]).slice(0,6), maxObserverCallbackMs:e.stats?.maxObserverCallbackMs||0, observerCallbacksOver16ms:e.stats?.observerCallbacksOver16ms||0, observerCallbacksOver50ms:e.stats?.observerCallbacksOver50ms||0, topPatterns:(e.stats?.topPatterns||[]).slice(0,8) } });
   if (e.type === 'performance' && (e.subtype === 'long-task' || e.subtype === 'long-animation-frame')) return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, entryStartTs:e.entryStartTs, entryEndTs:e.entryEndTs, startTimeMs:e.startTimeMs, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, durationMs:e.durationMs||0, blockingDurationMs:e.blockingDurationMs||0, researchExport:e.researchExport||null, scripts:e.subtype==='long-animation-frame'?(e.scripts||[]).slice(0,8):undefined, inputCorrelation:e.inputCorrelation||null, qolOperationOverlapAtCapture:e.subtype==='long-task'?hasCaptureTimeQolOverlap(e):undefined, attribution:e.attribution||null, pageUrl:e.pageUrl || e.url, url:e.url || e.pageUrl });
-  if (e.type === 'performance' && (e.subtype === 'generation-response-dom-signal' || e.subtype === 'generation-reply-text-observed' || e.subtype === 'generation-first-message-dom' || e.subtype === 'auto-lag-spike' || e.subtype === 'generation-followup-skipped-late')) return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, pageUrl:e.pageUrl || e.url, relatedRequestId:e.relatedRequestId, generationResponseTs:e.generationResponseTs, latencyMs:e.latencyMs, signalKind:e.signalKind, signalConfidence:e.signalConfidence, renderSignalVersion:e.renderSignalVersion,
+  if (e.type === 'performance' && (e.subtype === 'generation-response-dom-signal' || e.subtype === 'generation-reply-text-observed' || e.subtype === 'generation-first-message-dom' || e.subtype === 'auto-lag-spike' || e.subtype === 'generation-followup-skipped-late')) return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageUrl:e.pageUrl || e.url, relatedRequestId:e.relatedRequestId, generationResponseTs:e.generationResponseTs, latencyMs:e.latencyMs, signalKind:e.signalKind, signalConfidence:e.signalConfidence, renderSignalVersion:e.renderSignalVersion,
     phase:e.phase, textChars:e.textChars, hasLayoutBox:e.hasLayoutBox, exactReplyIdMatched:e.exactReplyIdMatched, observation:e.observation, paintConfirmed:e.paintConfirmed, mountedMessagesAtResponse:e.mountedMessagesAtResponse, mountedMessages:e.mountedMessages, mountedDelta:e.mountedDelta, mountedMessageKind:e.mountedMessageKind, generationContentAdded:e.generationContentAdded===true, matchedReplyId:e.matchedReplyId===true, priorMessageReinserted:e.priorMessageReinserted===true, spikeId:e.spikeId, rollingWindowMs:e.rollingWindowMs, rollingLongTaskMs:e.rollingLongTaskMs, longTaskCount:e.longTaskCount, worstLongTaskMs:e.worstLongTaskMs, reason:e.reason, intendedDelayMs:e.intendedDelayMs, actualDelayMs:e.actualDelayMs, latenessMs:e.latenessMs, coalescedCount:e.coalescedCount });
   if (e.type === 'performance' && e.subtype === 'research-export-phase') return {type:e.type,subtype:e.subtype,ts:e.ts,pageId:e.pageId,pageRole:e.pageRole||null,pageUrl:e.pageUrl||e.url,phase:e.phase,previousPhase:e.previousPhase,observation:e.observation};
   if (e.type === 'performance' && e.subtype === 'resource') return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, name:e.name, durationMs:e.durationMs||0, transferSize:e.transferSize||0, encodedBodySize:e.encodedBodySize||0, thirdParty:e.thirdParty===true });
@@ -1441,7 +1454,7 @@ function compactVersionProjection(e) {
   if (e.type === 'performance' && e.subtype === 'worker-resource-summary') return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, pageRole:e.pageRole||null, workerRole:e.workerRole, endpointGroup:e.endpointGroup, initiatorType:e.initiatorType, requests:e.requests||0, totalDurationMs:e.totalDurationMs||0, avgDurationMs:e.avgDurationMs||0, medianDurationMs:e.medianDurationMs||0, p95DurationMs:e.p95DurationMs||0, maxDurationMs:e.maxDurationMs||0, over500ms:e.over500ms||0, over1000ms:e.over1000ms||0, totalTransferSize:e.totalTransferSize||0, firstAt:e.firstAt, lastAt:e.lastAt };
   if (e.type === 'performance' && e.subtype === 'resource-timing-maintenance') return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, configuredSize:e.configuredSize, threshold:e.threshold, proactiveClears:e.proactiveClears||0 };
   if (e.type === 'performance' && e.subtype === 'worker-capture-profile') return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, pageRole:e.pageRole||null, workerRole:e.workerRole, domObserver:e.domObserver, resourceTiming:e.resourceTiming };
-  if (e.type === 'performance' && e.subtype === 'generation-dom-match-result') return {type:e.type,subtype:e.subtype,ts:e.ts,pageId:e.pageId,relatedRequestId:e.relatedRequestId,generationResponseTs:e.generationResponseTs,status:e.status,reason:e.reason,hasReplyId:e.hasReplyId===true,exactReplyPresentAtResponse:e.exactReplyPresentAtResponse===true,priorDomMutationCount:e.priorDomMutationCount||0,postResponseMessageMutationCount:e.postResponseMessageMutationCount||0,lateCheck:e.lateCheck===true,coverageLimited:e.coverageLimited===true,signalConfidence:e.signalConfidence};
+  if (e.type === 'performance' && e.subtype === 'generation-dom-match-result') return {type:e.type,subtype:e.subtype,ts:e.ts,pageId:e.pageId,tabId:e.tabId,relatedRequestId:e.relatedRequestId,generationResponseTs:e.generationResponseTs,status:e.status,reason:e.reason,hasReplyId:e.hasReplyId===true,exactReplyPresentAtResponse:e.exactReplyPresentAtResponse===true,priorDomMutationCount:e.priorDomMutationCount||0,postResponseMessageMutationCount:e.postResponseMessageMutationCount||0,lateCheck:e.lateCheck===true,coverageLimited:e.coverageLimited===true,signalConfidence:e.signalConfidence};
   if (e.type === 'performance' && e.subtype === 'scroll-performance-window') return {type:e.type,subtype:e.subtype,ts:e.ts,pageId:e.pageId,pageUrl:e.pageUrl||e.url,scrollBurstId:e.scrollBurstId,trigger:e.trigger,durationMs:e.durationMs,scrollEvents:e.scrollEvents,sampledFrames:e.sampledFrames,framesOver50Ms:e.framesOver50Ms,framesOver100Ms:e.framesOver100Ms,worstFrameGapMs:e.worstFrameGapMs,estimatedMissedFrames:e.estimatedMissedFrames,nearbyLongTasks:e.nearbyLongTasks,nearbyLongTaskMs:e.nearbyLongTaskMs,attribution:e.attribution};
   if (e.type === 'performance' && e.subtype === 'slow-input-event') return {type:e.type,subtype:e.subtype,ts:e.ts,pageId:e.pageId,tabId:e.tabId,pageUrl:e.pageUrl||e.url,eventKind:e.eventKind,durationMs:e.durationMs,inputDelayMs:e.inputDelayMs,processingMs:e.processingMs,entryStartTs:e.entryStartTs,attribution:e.attribution};
   if (e.type === 'performance' && (e.subtype === 'qol-trace-link-status' || e.subtype === 'qol-trace-capture-config')) return {type:e.type,subtype:e.subtype,ts:e.ts,pageId:e.pageId,status:e.status,enabled:e.enabled,traceLevel:e.traceLevel,handshakes:e.handshakes,received:e.received,lastTraceAgeMs:e.lastTraceAgeMs,handshakeResponses:e.handshakeResponses,qolIdentity:e.qolIdentity,reason:e.reason};
@@ -1494,10 +1507,12 @@ async function readExportSnapshot(db, button, pseudonymize) {
   const runtimeEvidence=SCIRuntimeVersion.collector();
   let chunk=[],chunkChars=0;
   const flushChunk=()=>{if(chunk.length){eventParts.push(chunk.join(''));chunk=[];chunkChars=0;}};
-  let firstTs=null,lastTs=null,scanned=0,projectionMs=0,sanitizeSerializeMs=0;
+  let firstTs=null,lastTs=null,scanned=0,projectionMs=0,sanitizeSerializeMs=0,retentionAccounting=null;
   const started=performance.now();
   await new Promise((resolve,reject)=>{
-    const tx=db.transaction(STORE,'readonly');
+    const tracked=db.objectStoreNames?.contains(RETENTION_STORE)===true;
+    const tx=db.transaction(tracked?[STORE,RETENTION_STORE]:STORE,'readonly');
+    if(tracked){const accounting=tx.objectStore(RETENTION_STORE).get('current');accounting.onsuccess=()=>{retentionAccounting=SCI_REPORT.retentionAccounting(accounting.result);};}
     const store=tx.objectStore(STORE);
     const source=store.indexNames.contains('ts')?store.index('ts'):store;
     const req=source.openCursor();
@@ -1525,12 +1540,12 @@ async function readExportSnapshot(db, button, pseudonymize) {
     tx.onabort=()=>reject(cursorError||tx.error||new Error('Inspector export transaction aborted.'));
   });
   flushChunk();
-  return {projected,eventParts,firstTs,lastTs,scanned,runtimeEvidence:runtimeEvidence.finish(chrome.runtime.getManifest().version),timing:{cursorWallMs:performance.now()-started,projectionMs,sanitizeSerializeMs}};
+  return {projected,eventParts,firstTs,lastTs,scanned,retentionAccounting,runtimeEvidence:runtimeEvidence.finish(chrome.runtime.getManifest().version),timing:{cursorWallMs:performance.now()-started,projectionMs,sanitizeSerializeMs}};
 }
 
-function summarizeExportSnapshot({projected,firstTs,lastTs,scanned:total,retentionLimit=null}) {
-  const summary = buildSummary(projected, {firstTs,lastTs,retainedEvents:total,retentionLimit,scope:"full-retained-projection"});
-  return { eventCount: total, firstTs, lastTs, durationMs: firstTs != null && lastTs != null ? Math.max(0,lastTs-firstTs) : 0, ...buildVersionDiagnostics(projected), quickDislike: summary.quickDislike, recommendationFeedback: summary.recommendationFeedback, nativeCharacterRating:summary.nativeCharacterRating, feedbackTransactionTimeline:summary.feedbackTransactionTimeline, apiEndpointInventory:summary.apiEndpointInventory, nativeMemoryProbe:summary.nativeMemoryProbe, messageBookmarkDiagnostics:summary.messageBookmarkDiagnostics, pageStartupSessions:summary.pageStartupSessions, pageStartupCost:summary.pageStartupCost, pageSessionComparison:summary.pageSessionComparison, lorebookOperations:summary.lorebookOperations, nativeLorebookResearch:summary.nativeLorebookResearch, generationResearch:summary.generationResearch, historicalModelResearch:summary.historicalModelResearch, lorebookImportResearch:summary.lorebookImportResearch, generationQuotaResearch:summary.generationQuotaResearch, chatExportResearch:summary.chatExportResearch, favoritesCoverage:summary.favoritesCoverage, inspectorWorkerActivity:summary.inspectorWorkerActivity, qolTraceAvailability:summary.qolTraceAvailability,     rateLimits:summary.rateLimits, researchExport:summary.researchExport, captureConfidence:summary.captureConfidence, performanceByContext:summary.performanceByContext, domRepetition:summary.domRepetition, messageRemountPressure:summary.messageRemountPressure, diagnosticConsistencyWarnings: summary.diagnosticConsistencyWarnings, listingRefill: buildListingRefillDiagnostics(projected), captureHealth: summary.captureHealth, scrollAndInput: summary.scrollAndInput, layoutShiftDiagnostics:summary.layoutShiftDiagnostics, longTaskAttribution: summary.longTaskAttribution, generationRender: buildGenerationRenderDiagnostics(projected), recentPerformance: buildRecentPerformanceComparison(projected), pageHotspots: buildPageInstanceHotspots(projected), pagePressureGrowth: buildPagePressureGrowthDiagnostics(projected), autoLagSpikes: projected.filter(e=>e.type==='performance'&&e.subtype==='auto-lag-spike').length, summary };
+function summarizeExportSnapshot({projected,firstTs,lastTs,scanned:total,retentionLimit=null,retentionAccounting=null}) {
+  const summary = buildSummary(projected, {firstTs,lastTs,retainedEvents:total,retentionLimit,retentionAccounting,scope:"full-retained-projection"});
+  return { eventCount: total, firstTs, lastTs, durationMs: firstTs != null && lastTs != null ? Math.max(0,lastTs-firstTs) : 0, ...buildVersionDiagnostics(projected), quickDislike: summary.quickDislike, recommendationFeedback: summary.recommendationFeedback, nativeCharacterRating:summary.nativeCharacterRating, feedbackTransactionTimeline:summary.feedbackTransactionTimeline, apiEndpointInventory:summary.apiEndpointInventory, nativeMemoryProbe:summary.nativeMemoryProbe, messageBookmarkDiagnostics:summary.messageBookmarkDiagnostics, pageStartupSessions:summary.pageStartupSessions, pageStartupCost:summary.pageStartupCost, pageSessionComparison:summary.pageSessionComparison, lorebookOperations:summary.lorebookOperations, nativeLorebookResearch:summary.nativeLorebookResearch, generationResearch:summary.generationResearch, historicalModelResearch:summary.historicalModelResearch, lorebookImportResearch:summary.lorebookImportResearch, generationQuotaResearch:summary.generationQuotaResearch, chatExportResearch:summary.chatExportResearch, favoritesCoverage:summary.favoritesCoverage, inspectorWorkerActivity:summary.inspectorWorkerActivity, qolTraceAvailability:summary.qolTraceAvailability,     rateLimits:summary.rateLimits, researchExport:summary.researchExport, captureConfidence:summary.captureConfidence, performanceByContext:summary.performanceByContext, domRepetition:summary.domRepetition, messageRemountPressure:summary.messageRemountPressure, diagnosticConsistencyWarnings: summary.diagnosticConsistencyWarnings, listingRefill: summary.listingRefill, captureHealth: summary.captureHealth, scrollAndInput: summary.scrollAndInput, layoutShiftDiagnostics:summary.layoutShiftDiagnostics, longTaskAttribution: summary.longTaskAttribution, generationRender: summary.generationRender, recentPerformance: summary.recentPerformance, pageHotspots: summary.pageHotspots, pagePressureGrowth: summary.pagePressureGrowth, autoLagSpikes: summary.autoLagSpikes.count, summary };
 }
 
 
@@ -4438,7 +4453,11 @@ function renderOverview() {
   if (s.qolTrace?.operations?.count) chips.push(['QoL trace ops', s.qolTrace.operations.count]);
   const extra = [];
   const cov=s.recordingCoverage,own=s.inspectorSelfPerformance,compat=s.diagnosticProtocolCompatibility;
+  const runtime=SCIRuntimeVersion.collector();for(const event of allEvents)runtime.add(event);
+  const versions=runtime.finish(chrome.runtime.getManifest().version),consistency=versions.runtimeConsistency,relations=consistency.relationships;
+  extra.push(`<div><strong>Runtime version evidence (loaded sample):</strong> installed ${esc(versions.installedVersionAtExport??'unknown')} · exporter ${esc(versions.exporterVersion)}${consistency.installedExporterMismatch===true?" (installed/exporter mismatch)":""} · producer ${esc(versions.recordingProducerVersion??'unknown')} · ${relations.contentBridge.mismatchRows}/${relations.contentBridge.comparableRows} content/bridge mismatches among comparable network rows · ${relations.contentInstalledAtReceipt.mismatchRows} content/receipt manifest mismatches · ${relations.contentReceiverSource.mismatchRows} content/receiver source mismatches · ${consistency.unstampedRows} unstamped rows. <em>Missing stamps remain unknown; reload/reopen stale extension tabs if mismatches persist. Full retained evidence is in the recording export.</em></div>`);
   extra.push(`<div><strong>Retained evidence:</strong> ${esc(cov.status)} · ${cov.documentsWithoutObservedStart} document(s) without observed start · ${esc(cov.issues.join(", ")||"no explicit limitations")}.</div>`);
+  if(viewerRetentionAccounting){const r=viewerRetentionAccounting;extra.push(`<div><strong>Automatic retention pruning:</strong> ${r.prunedEvents.toLocaleString()} committed deletions since ${esc(new Date(r.trackingStartedAt).toISOString())} · ${r.completeSinceClear?'tracking covers this database/clear epoch':'earlier deletions unknown'}.</div>`);}
   if(own.pressureSamples)extra.push(`<div><strong>Inspector sampled overhead:</strong> ${own.sampledEmitCalls??"unknown"} timed emit calls · ${own.meanSampledEmitWallMs===null?"unknown":own.meanSampledEmitWallMs.toFixed(3)+" ms mean"} · ${own.deliveryUnconfirmed??"unknown"} unconfirmed entries at latest samples. Not total CPU.</div>`);
   if(compat.observed)extra.push(`<div><strong>Feature diagnostic compatibility:</strong> ${compat.recognized}/${compat.observed} mapped feature markers · ${compat.rejectedFields} rejected known fields · ${compat.unknownFields} null known fields. Unmapped is not necessarily unsupported.</div>`);
   if(s.generationQuotaResearch?.observedResponses){const q=s.generationQuotaResearch;extra.push(`<div><strong>Generation quota research:</strong> ${q.successfulResponses} successful response(s) · ${q.rateLimitedResponses} HTTP 429 · observed rolling 24h peak ${q.windows['24h'].peak} · ${q.recoveryEpisodes.length} observed recovery episode(s). <em>Support-reported quota reference; local observations do not establish actual reset time or countdown.</em></div>`);}
@@ -4549,6 +4568,7 @@ function renderOverview() {
     extra.push(`<div><strong>Generation pressure sampling:</strong> ${h.generationCachedPressureSnapshots||0}/${h.generationPressureSamples} snapshots reused cached DOM/resource counts · sampler ${h.pressureSamplerVersionObserved ? `v${h.pressureSamplerVersionObserved}` : 'unverified/older runtime'}${decisions ? ` · ${decisions}` : ''}. <em>Cached counts are not fresh DOM measurements. If the sampler is unverified, reload tabs after the extension update before comparing performance.</em></div>`);
   }
   if(s.captureHealth?.legacyPressureResponseWithFollowupMetadata) extra.push(`<div><strong>Legacy pressure metadata:</strong> ${s.captureHealth.legacyPressureResponseWithFollowupMetadata.toLocaleString()} generation-response snapshot(s) carry follow-up fields from a pre-v3 pressure sampler. Ignore those follow-up fields on response snapshots; request-linked samples remain preserved.</div>`);
+  if(s.generationRender?.count&&s.generationRender.finalResultCoverage){const c=s.generationRender.finalResultCoverage;extra.push(`<div><strong>Generation final-check coverage:</strong> ${c.matched}/${c.responseRows} exact matches · ${c.matchedOutsideWindow} after 8s · ${c.notRetained} without retained result · ${c.unscopedResponses} unscoped · ${c.ambiguousResponses+c.conflictingFinalResults} ambiguous/conflicting. Missing or late checks do not establish failed rendering.</div>`);}
   if(s.generationRender?.generationsWithDomSamplingGaps) extra.push(`<div><strong>Generation DOM coverage:</strong> ${s.generationRender.generationsWithDomSamplingGaps} response window(s) overlapped Inspector DOM sampling gaps; ${s.generationRender.domMatchNotRecorded} lacked a finalized DOM match event. Missing signals are not automatically rendering failures.</div>`);
   if (s.messageRemountPressure?.batches) {
     const m=s.messageRemountPressure;
@@ -4567,6 +4587,7 @@ function renderOverview() {
     if(p.driverDocuments)extra.push(`<div><strong>Counter performance:</strong> ${p.driverDocuments} marked document(s) · ${p.performance.longTasks} Long Tasks · ${p.longTaskMsPerRetainedDocumentMinute??'?'} ms / retained document-minute · ${p.longTaskMsPerConfirmedDocumentNumber??'?'} ms / confirmed document-number. Reload dispatch markers ${m.requests}; observed same-tab navigation ${m.navigationObserved}; ready ${m.completed}; ambiguous ${m.ambiguous}; navigation not observed ${m.unobserved}. <em>Retained spans and confirmation observations are not complete runtime or generation coverage.</em></div>`);
     if(p.tabCohorts?.count)extra.push(`<div><strong>Counter tab cohorts:</strong> ${p.tabCohorts.count} observed tab identities; ${p.tabCohorts.rows.map((r,i)=>`#${i+1}: ${r.performance.longTasks} tasks · ${r.longTaskMsPerSuccessfulScopedHttpGeneration??'?'} ms / scoped HTTP success · ${r.activeLongTaskOverlapMsPerWindowMinute??'?'} ms active overlap / window-minute`).join(' | ')}. <em>Observed spans only; not a controlled benchmark.</em></div>`);
     const w=p.maintenanceProtocol;if(w&&(w.wireObservations||w.invalidWireObservations))extra.push(`<div><strong>Structured Counter maintenance:</strong> ${w.phaseObservations.reserved} reserved · ${w.phaseObservations.dispatched} dispatched · ${w.phaseObservations.cancelled} cancelled · ${w.unconflictedProducerCompletions} unconflicted producer completions · ${w.verifiedCompletions} independently correlated completions. Unified scoped dispatch attempts ${w.dispatchAttempts}; exact legacy co-emissions ${w.exactLegacyCoemissions}; identity conflicts ${w.identityConflicts}; terminal conflicts ${w.terminalConflicts}; ambiguous phases ${w.ambiguousPhases}; invalid retained observations ${w.invalidWireObservations}. <em>Legacy counts above are separate evidence views, not additional attempts. Retention and missing phases limit coverage.</em></div>`);
+    if(w?.byDispatchVisibility){const v=w.byDispatchVisibility,q=w.phaseCoverage;extra.push(`<div><strong>Structured dispatch visibility:</strong> ${v.visible.producerCompletions} visible · ${v.hidden.producerCompletions} hidden · ${v.unknown.producerCompletions} unknown among unconflicted producer completions. ${q.completeTriples}/${q.cleanOperations} clean operations with all three retained phases; ${q.missingReservation} without reservation, ${q.missingDispatch} without dispatch, ${q.missingTerminal} without terminal. Missing phases do not establish failure.</div>`);}
     if(c.incompleteObservations)extra.push(`<div><strong>Network continuity:</strong> ${c.incompleteObservations} incomplete request observation(s) · explicit interruption times ${c.explicitInterruptionObservation} · later exact terminal observations ${c.withLaterTerminal} · incomplete identities without terminal ${c.withoutTerminal}. <em>Incomplete records are not HTTP results.</em></div>`);
   }
   if (s.counterDriver?.logicalEvents) {
@@ -4825,30 +4846,29 @@ function compactUiEvent(e) {
   return out;
 }
 
-async function getLocalEventCount(db) {
-  return await new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE, 'readonly');
-    const req = tx.objectStore(STORE).count();
-    req.onsuccess = () => resolve(req.result || 0);
-    req.onerror = () => reject(req.error);
-  });
-}
-
-async function getLatestLocalEvents(db, limit = UI_EVENT_LIMIT) {
-  return await new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE, 'readonly');
-    const store = tx.objectStore(STORE);
-    const source = store.indexNames.contains('ts') ? store.index('ts') : store;
-    const out = [];
-    const req = source.openCursor(null, 'prev');
-    req.onsuccess = () => {
-      const cursor = req.result;
-      if (!cursor || out.length >= limit) return;
-      out.push(compactUiEvent(cursor.value));
-      cursor.continue();
-    };
-    tx.oncomplete = () => resolve(out.reverse());
-    tx.onerror = () => reject(tx.error);
+// The count can stay unchanged at the retention cap while new rows replace old
+// ones. Read count, newest insertion key, and (when needed) the recent sample
+// inside one readonly transaction. No change to the viewer refresh cadence.
+async function getLocalViewerSnapshot(db, prior, force=false, limit=UI_EVENT_LIMIT) {
+  return await new Promise((resolve,reject)=>{
+    const tracked=db.objectStoreNames?.contains(RETENTION_STORE)===true;
+    const tx=db.transaction(tracked?[STORE,RETENTION_STORE]:STORE,'readonly'),store=tx.objectStore(STORE);
+    const out=[];let total=null,latestKey=null,countReady=false,keyReady=false,accountingReady=!tracked,retentionAccounting=null,changed=false,error=null;
+    const fail=e=>{error=e;try{tx.abort();}catch(_){reject(e);}};
+    function maybeRead(){
+      if(!countReady||!keyReady||!accountingReady)return;
+      changed=force||!prior||prior.total!==total||prior.latestKey!==latestKey||JSON.stringify(prior.retentionAccounting??null)!==JSON.stringify(retentionAccounting);
+      if(!changed)return;
+      try{const source=store.indexNames.contains('ts')?store.index('ts'):store,req=source.openCursor(null,'prev');
+        req.onsuccess=()=>{try{const cursor=req.result;if(!cursor||out.length>=limit)return;out.push(compactUiEvent(cursor.value));if(out.length<limit)cursor.continue();}catch(e){fail(e);}};
+      }catch(e){fail(e);}
+    }
+    if(tracked){const read=tx.objectStore(RETENTION_STORE).get('current');read.onsuccess=()=>{retentionAccounting=SCI_REPORT.retentionAccounting(read.result);accountingReady=true;maybeRead();};}
+    const count=store.count(),last=store.openKeyCursor(null,'prev');
+    count.onsuccess=()=>{total=count.result||0;countReady=true;maybeRead();};
+    last.onsuccess=()=>{latestKey=last.result?.primaryKey??null;keyReady=true;maybeRead();};
+    tx.oncomplete=()=>resolve({total,latestKey,changed,retentionAccounting,events:changed?out.reverse():null});
+    tx.onerror=tx.onabort=()=>reject(error||tx.error||new Error('Viewer snapshot interrupted.'));
   });
 }
 
@@ -4864,21 +4884,21 @@ async function getLocalEventById(id) {
   } finally { db.close(); }
 }
 
-let viewerRefreshBusy=false, viewerExportBusy=false,viewerClearBusy=false;
+let viewerRefreshBusy=false, viewerExportBusy=false,viewerClearBusy=false,viewerSnapshot=null;
 async function refresh(force = false) {
   if(viewerRefreshBusy||viewerExportBusy||viewerClearBusy)return;
   viewerRefreshBusy=true;let db=null;
   const box = $('#events');
   try {
     db = await openLocalDb();
-    const total = await getLocalEventCount(db);
-    if (!force && allEvents.length && total === storedTotal) { return; }
-    const events = await getLatestLocalEvents(db, UI_EVENT_LIMIT);
+    const snapshot=await getLocalViewerSnapshot(db,viewerSnapshot,force);
     db.close();db=null;
-    allEvents = events;
-    storedTotal = total;
+    if(!snapshot.changed)return;
+    allEvents=snapshot.events;
+    storedTotal=snapshot.total;viewerRetentionAccounting=snapshot.retentionAccounting;
     renderOverview();
     applyFilters();
+    viewerSnapshot={total:snapshot.total,latestKey:snapshot.latestKey,retentionAccounting:snapshot.retentionAccounting};
   } catch (err) {
     console.error('Inspector refresh failed', err);
     if (box) {
@@ -4946,6 +4966,15 @@ function redactLorebookExportPayload(value, depth = 0, stats = { contentFields:0
   if(privacy) out._inspectorLorebookPrivacy=privacy;
   return {value:out,stats};
 }
+// Bounded cache of pure field-name rules, never payload values. Unusual or
+// long keys still run the original checks without being cached.
+const exportKeyPolicyCache=new Map();
+function exportKeyPolicy(k){
+  const cached=exportKeyPolicyCache.get(k);if(cached!==undefined)return cached;
+  const rule=(/sct_install_[A-Za-z0-9_-]{43}/.test(k)?1:0)|(isSecretKey(k)?2:0)|(/^(?:locationHash|urlHash|fragment)$/i.test(k)?4:0)|(/^(?:search|queryString)$/i.test(k)?8:0);
+  if(exportKeyPolicyCache.size<512&&/^[A-Za-z_][A-Za-z_0-9]{0,63}$/.test(k))exportKeyPolicyCache.set(k,rule);
+  return rule;
+}
 function sanitizeForExport(value, depth = 0, parentKey = "") {
   if (depth > 12) return '[MAX_DEPTH]';
   if (value == null || ['number','boolean'].includes(typeof value)) return value;
@@ -4954,7 +4983,7 @@ function sanitizeForExport(value, depth = 0, parentKey = "") {
   if (typeof value === 'object') {
     const out = {};
     const credentialPair=isSearchCredentialKey(value.key)||isSearchCredentialKey(value.name)||/(?:^|[.\[]) *(?:typesenseSearchKey|x-typesense-api-key)(?:$|[.\]])/i.test(String(value.path||''));
-    for (const [k,v] of Object.entries(value)) if(!/sct_install_[A-Za-z0-9_-]{43}/.test(k)) out[k] = credentialPair && k==='value' ? '[REDACTED]' : parentKey === 'pageStartupSessions' && k === 'sessions' && typeof v === 'number' ? v : isSecretKey(k) ? '[REDACTED]' : (/^(?:locationHash|urlHash|fragment)$/i.test(k) || (k==='hash' && typeof v==='string' && v.startsWith('#'))) ? '[REDACTED_FRAGMENT]' : /^(?:search|queryString)$/i.test(k) && typeof v === 'string' ? inspectorSafeUrl(v) : sanitizeForExport(v, depth + 1, k);
+    for (const [k,v] of Object.entries(value)) {const rule=exportKeyPolicy(k);if(rule&1)continue;out[k] = credentialPair && k==='value' ? '[REDACTED]' : parentKey === 'pageStartupSessions' && k === 'sessions' && typeof v === 'number' ? v : rule&2 ? '[REDACTED]' : ((rule&4) || (k==='hash' && typeof v==='string' && v.startsWith('#'))) ? '[REDACTED_FRAGMENT]' : (rule&8) && typeof v === 'string' ? inspectorSafeUrl(v) : sanitizeForExport(v, depth + 1, k);}
     return out;
   }
   return String(value);
@@ -5327,11 +5356,12 @@ function makeShareSafePseudonymizer() {
   return transform;
 }
 
-const DB_NAME = 'spicychat-inspector', STORE = 'events';
+const DB_NAME = 'spicychat-inspector', STORE = 'events', RETENTION_STORE='retentionAccounting';
 function openLocalDb() {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME);
-    req.onsuccess = () => resolve(req.result);
+    req.onupgradeneeded=()=>req.transaction.abort();
+    req.onsuccess = () => {const db=req.result;db.onversionchange=()=>db.close();resolve(db);};
     req.onerror = () => reject(req.error || new Error('Could not open Inspector database.'));
   });
 }
@@ -5379,7 +5409,7 @@ async function exportJson() {
       exportPreparationTiming:{...receipt,outcome:'pre-compression',note:'Wall time; full export timing is available separately in the local viewer.'},
       exportedAt: new Date().toISOString(), extension: 'SpicyChat Inspector', version, versionMeaning:'legacy installed manifest version at export, not recording producer', installedVersionAtExport:version, exporterVersion:SCIRuntimeVersion.EXPORTER_VERSION, recordingProducerVersion:snapshot.runtimeEvidence.recordingProducerVersion, runtimeVersionEvidence:snapshot.runtimeEvidence, shareSafePseudonymized:shareSafe,
       storedEvents: total,
-      exportSnapshot:{method:"single-readonly-cursor",retainedEvents:total,serializedEvents:total,scope:"retained records only; not recording completeness"},
+      exportSnapshot:{method:"single-readonly-cursor",retainedEvents:total,serializedEvents:total,retentionAccounting:snapshot.retentionAccounting,scope:"retained records only; not recording completeness"},
       note: 'Defense-in-depth sanitization is applied at capture/storage and again during export. Sensitive network payloads are metadata-only by default: chat text/history, persona text, account/profile fields, character-authoring text, Rulebook instructions/descriptions/labels, image uploads, third-party payloads, Lorebook entry content/keywords and native Memory text are redacted while diagnostic counts/IDs/status/model fields and fingerprints are retained where useful. Confirmed first-message render timing excludes unverified DOM signals. Export reads IndexedDB directly and uses gzip when supported. DOM batches retain aggregate counts but only a compact representative sample. Attribution is evidence-based.',
       summaryScope: 'full capture compact projection (not raw event count)', loadedSampleEvents: recentSampleCount,
       eventCountScopes:{storedEvents:total,fullProjectionEvents:fullCaptureVersions.summary?.totalEvents??null,recentLoadedSampleEvents:recentSampleCount,projectionOmitsLowValueEvents:true},
@@ -5419,7 +5449,7 @@ async function exportJson() {
   } finally {
     if(db)try{db.close();}catch(_){}
     button.disabled = false;
-    button.textContent = original;$('#refresh').disabled=false;$('#clear').disabled=false;viewerExportBusy=false;
+    button.textContent = original;$('#refresh').disabled=false;$('#clear').disabled=false;viewerExportBusy=false;exportKeyPolicyCache.clear();
     receipt.elapsedWallMs=performance.now()-started;receipt.finishedAt=new Date().toISOString();renderExportTiming(receipt);
   }
 }

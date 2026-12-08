@@ -57,6 +57,30 @@ def changelog_section(data, version):
     return section + "\n"
 
 
+RUNTIME_STAMPS = {
+    "content.js": {"INSPECTOR_VERSION": "{version}", "INSPECTOR_CONTENT_BUILD": "sci-content-{version}-source-v1"},
+    "bridge.js": {"BRIDGE_VERSION": "{version}", "BRIDGE_BUILD": "sci-bridge-{version}-source-v1"},
+    "background.js": {"RECEIVER_VERSION": "{version}", "RECEIVER_BUILD": "sci-receiver-{version}-source-v1"},
+    "diagnostic-runtime-version.js": {"EXPORTER_VERSION": "{version}"},
+}
+
+
+def check_runtime_stamps(files, version):
+    """Reject source or packaged runtime/manifest mismatches before publishing."""
+    for name, fields in RUNTIME_STAMPS.items():
+        require(name in files, f"Missing runtime version source: {name}")
+        source = files[name].decode("utf-8-sig")
+        for field, template in fields.items():
+            pattern = r"(?m)^\s*const\s+" + re.escape(field) + r"\s*=\s*(['\"])([^'\"\r\n]+)\1\s*;"
+            found = re.findall(pattern, source)
+            require(len(found) == 1 and found[0][1] == template.format(version=version),
+                    f"Runtime version mismatch: {name}: {field}")
+    for name in ("popup.html", "inspector.html"):
+        require(name in files, f"Missing runtime version UI: {name}")
+        found = re.findall(r'id="version">v([^<]+)</small>', files[name].decode("utf-8-sig"))
+        require(found == [version], f"Runtime version mismatch: {name}: version label")
+
+
 def source_version(root=ROOT):
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8-sig"))
     require(manifest.get("name") == NAME and manifest.get("manifest_version") == 3, "Unexpected source manifest")
@@ -64,6 +88,7 @@ def source_version(root=ROOT):
     version_tuple(version)
     require("version_name" not in manifest, "manifest.version is the only release version")
     require(manifest.get("background", {}).get("service_worker") == "background.js", "Unreviewed background worker layout")
+    check_runtime_stamps({name: (root / name).read_bytes() for name in (*RUNTIME_STAMPS, "popup.html", "inspector.html")}, version)
     return manifest, changelog_section((root / "CHANGELOG.md").read_text(encoding="utf-8-sig"), version)
 
 
@@ -163,6 +188,7 @@ def verify(path, version, target, expected=None):
     require(manifest.get("version") == version and manifest.get("name") == NAME and manifest.get("manifest_version") == 3,
             "ZIP identity or version mismatch")
     require("version_name" not in manifest, "Unexpected version alias")
+    check_runtime_stamps(files, version)
     require(references(manifest, files) <= files.keys(), f"Missing references: {sorted(references(manifest, files) - files.keys())}")
     if target == "chrome":
         require(manifest.get("background") == {"service_worker": "background.js"} and "browser_specific_settings" not in manifest, "Invalid Chromium manifest")

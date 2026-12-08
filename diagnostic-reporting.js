@@ -11,6 +11,10 @@ const SCI_REPORT = (() => {
     if(e?.type==='lifecycle'&&e.subtype==='recording-boundary')return {type:e.type,subtype:e.subtype,ts:e.ts,pageId:e.pageId,tabId:e.tabId,recording:typeof e.recording==='boolean'?e.recording:null,captureEpoch:count(e.captureEpoch)};
     return null;
   }
+  function retentionAccounting(v){
+    if(v?.schemaVersion!==1||!Number.isSafeInteger(v.trackingStartedAt)||v.trackingStartedAt<=0||v.trackingStartedAt>253402300799999||typeof v.completeSinceClear!=='boolean'||count(v.prunedEvents)===null||!(v.lastPrunedAt===null?v.prunedEvents===0:v.prunedEvents>0&&Number.isSafeInteger(v.lastPrunedAt)&&v.lastPrunedAt>=v.trackingStartedAt&&v.lastPrunedAt<=253402300799999))return null;
+    return {schemaVersion:1,trackingStartedAt:v.trackingStartedAt,completeSinceClear:v.completeSinceClear,prunedEvents:v.prunedEvents,lastPrunedAt:v.lastPrunedAt};
+  }
   function coverage(events,bounds={},health={},runs={}){
     const starts=events.filter(e=>e.type==='lifecycle'&&e.subtype==='page-start');
     const boundaries=events.filter(e=>e.type==='lifecycle'&&e.subtype==='recording-boundary');
@@ -19,6 +23,7 @@ const SCI_REPORT = (() => {
     const observedStarts=new Set(starts.map(e=>e.pageId).filter(Boolean));
     let withoutStart=0;for(const page of pages)if(!observedStarts.has(page))withoutStart++;
     const retained=count(bounds?.retainedEvents),cap=count(bounds?.retentionLimit),loaded=events.length;
+    const retention=retentionAccounting(bounds?.retentionAccounting);
     const issues=[];
     if((health.observerBudgetSkippedMutationRecords||0)>0)issues.push('dom-budget-omissions');
     if((health.inspectorSelfThrottleEvents||0)>0)issues.push('self-throttle-observed');
@@ -27,10 +32,11 @@ const SCI_REPORT = (() => {
     if((runs.outcomes?.['terminal-not-observed']||0)>0)issues.push('export-terminal-not-observed');
     if(withoutStart)issues.push('document-start-not-retained');
     if(retained!==null&&cap!==null&&retained>=cap)issues.push('retention-cap-reached-or-exceeded');
+    if(retention?.prunedEvents>0)issues.push('retention-pruning-observed');
     if(bounds?.scope==='ui-sample'&&retained!==null&&retained>loaded)issues.push('ui-sample-truncated');
     if(boundaries.some(e=>e.recording===false))issues.push('recording-stop-observed');
     if(events.some(e=>e.type==='performance'&&e.subtype==='page-pressure'&&((count(e.inspectorSelfSample?.deliveryUnconfirmed)||0)>0||(count(e.inspectorSelfSample?.deliveryNotStored)||0)>0)))issues.push('delivery-not-fully-confirmed');
-    return {scope:bounds?.scope||'provided-events',retainedEvents:retained,analyzedEvents:loaded,retentionLimit:cap,retentionPrunedEvents:null,firstTs:n(bounds?.firstTs)??null,lastTs:n(bounds?.lastTs)??null,documents:pages.size,documentsWithoutObservedStart:withoutStart,recordingStarts:boundaries.filter(e=>e.recording===true).length,recordingStops:boundaries.filter(e=>e.recording===false).length,mobileSamplingMarkers:mobiles.length,mobileDroppedEvents:sum(mobiles,e=>e.droppedEvents),domSkippedRecords:events.some(e=>e.type==='dom'&&e.subtype==='mutation-batch')?n(health.observerBudgetSkippedMutationRecords):null,missingExportTerminals:n(runs.outcomes?.['terminal-not-observed']),issues,status:!loaded?'empty':issues.length?'limitations-observed':'no-explicit-limitations-observed',note:'Retained observations only. A missing start or terminal may reflect scope, retention, sampling or an operation still running. Current retention cap is not historical deletion evidence. No global completeness guarantee.'};
+    return {scope:bounds?.scope||'provided-events',retainedEvents:retained,analyzedEvents:loaded,retentionLimit:cap,retentionPrunedEvents:retention?.completeSinceClear?retention.prunedEvents:null,retentionAccounting:retention,retentionPrunedSinceTrackingStarted:retention?.prunedEvents??null,retentionExcessRows:retained!==null&&cap!==null?Math.max(0,retained-cap):null,projectionOmittedRows:bounds?.scope==='full-retained-projection'&&retained!==null&&retained>=loaded?retained-loaded:null,viewerSampleOmittedRows:bounds?.scope==='ui-sample'&&retained!==null&&retained>=loaded?retained-loaded:null,retentionLimitBasis:cap===null?null:'configured limit, not an eviction count',firstTs:n(bounds?.firstTs)??null,lastTs:n(bounds?.lastTs)??null,documents:pages.size,documentsWithoutObservedStart:withoutStart,recordingStarts:boundaries.filter(e=>e.recording===true).length,recordingStops:boundaries.filter(e=>e.recording===false).length,mobileSamplingMarkers:mobiles.length,mobileDroppedEvents:sum(mobiles,e=>e.droppedEvents),domSkippedRecords:events.some(e=>e.type==='dom'&&e.subtype==='mutation-batch')?n(health.observerBudgetSkippedMutationRecords):null,missingExportTerminals:n(runs.outcomes?.['terminal-not-observed']),issues,status:!loaded?'empty':issues.length?'limitations-observed':'no-explicit-limitations-observed',note:'Retained observations only. A missing start or terminal may reflect scope, retention, sampling or an operation still running. Current retention cap is not historical deletion evidence. Pruning counts cover committed automatic deletions since tracking began; prior pruning is unknown unless tracking began on an empty or explicitly cleared database. No global completeness guarantee.'};
   }
   function selfPerformance(events,health={}){
     const latest=new Map(),samples=[];let unscoped=0;
@@ -145,5 +151,5 @@ const SCI_REPORT = (() => {
     const rows=meta=>{const w=meta?.fullCaptureVersions?.summary?.cumulativeWorkload?.comparisonBins;if(w?.widthMs!==300000||!Array.isArray(w.rows)||w.rows.length>576)return null;const m=new Map();for(const r of w.rows){if(!Number.isSafeInteger(r?.startTs)||r.startTs%300000||count(r.retainedObservations)===null||!r.retainedObservations||n(r.longTaskMs)===null||count(r.longTasksStarted)===null||count(r.missingTaskIntervals)===null||m.has(r.startTs))return null;m.set(r.startTs,r);}return m;};
     const x=rows(a),y=rows(b);if(!x||!y)return null;const keys=[...x.keys()].filter(k=>y.has(k)).sort((a,b)=>a-b);return {commonBins:keys.length,windowMs:keys.length*300000,firstTs:keys[0]??null,lastExclusiveTs:keys.length?keys.at(-1)+300000:null,baselineLongTasks:keys.length?sum(keys,k=>x.get(k).longTasksStarted):null,candidateLongTasks:keys.length?sum(keys,k=>y.get(k).longTasksStarted):null,baselineLongTaskMs:keys.length?sum(keys,k=>x.get(k).longTaskMs):null,candidateLongTaskMs:keys.length?sum(keys,k=>y.get(k).longTaskMs):null,baselineMissingTaskIntervals:keys.length?sum(keys,k=>x.get(k).missingTaskIntervals):null,candidateMissingTaskIntervals:keys.length?sum(keys,k=>y.get(k).missingTaskIntervals):null,note:'Common five-minute UTC bins with retained activity in both files, possibly non-contiguous. Excludes partial edge bins. No inference of complete coverage or same browser/profile.'};
   }
-  return {selfSample,project,coverage,selfPerformance,comparison,workload,commonWorkloadWindows,storageForwardingScope};
+  return {selfSample,project,coverage,retentionAccounting,selfPerformance,comparison,workload,commonWorkloadWindows,storageForwardingScope};
 })();

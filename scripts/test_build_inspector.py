@@ -2,7 +2,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from build_inspector import allowed, build, changelog_section, source_version, version_tuple, variant, ROOT
+from build_inspector import allowed, build, changelog_section, source_version, version_tuple, variant, check_runtime_stamps, RUNTIME_STAMPS, ROOT
 
 
 class ReleaseTests(unittest.TestCase):
@@ -23,6 +23,16 @@ class ReleaseTests(unittest.TestCase):
             self.assertFalse(allowed(name), name)
         for name in ("manifest.json", "background.js", "LICENSE", "assets/icon.png", "icons/a.svg"):
             self.assertTrue(allowed(name), name)
+
+    def test_runtime_source_version_guard(self):
+        version = source_version(ROOT)[0]["version"]
+        files = {name: (ROOT / name).read_bytes() for name in (*RUNTIME_STAMPS, "popup.html", "inspector.html")}
+        check_runtime_stamps(files, version)
+        for name in files:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                modified = dict(files)
+                modified[name] = modified[name].replace(version.encode(), b"9.9.9")
+                check_runtime_stamps(modified, version)
 
     def test_both_current_packages_and_determinism(self):
         with tempfile.TemporaryDirectory() as d:
