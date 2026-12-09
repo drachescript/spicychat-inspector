@@ -147,9 +147,222 @@ const SCI_REPORT = (() => {
     const cs=overlap(callbacks),observerByWorkload=[...groups.values()].sort((a,b)=>(b.wallMs??b.measuredMs??0)-(a.wallMs??a.measuredMs??0)).map(r=>({...r,wallMs:round(r.wallMs),measuredMs:round(r.measuredMs),flushMs:round(r.flushMs),contaminatedWallMs:round(r.contaminatedWallMs),meanMeasuredMs:r.measuredCallbacks>0&&r.measuredMs!==null?round(r.measuredMs/r.measuredCallbacks):null}));
     return {schemaVersion:1,firstObservedTs:first,lastObservedTs:last,taskObservations:taskCount,missingTaskIntervals,startupBursts:{groupMs:5000,analysisWindowMs:30000,count:bursts.length,uniqueDocumentStarts:starts.size,unscopedStarts,top},storageCallbacks:{observations:storageObservations,phaseOrIntervalUnavailable:storagePhaseUnavailable,unscoped:unscopedStorage,maxWallMs:round(max(callbacks,x=>x.d)),sumWallMs:callbacks.length?cs.sumMs:null,unionEstimatedWaitMs:callbacks.length?cs.unionMs:null,peakOverlappingForwardingTabs:cs.peakTabs,estimatedMultiForwardingTabOverlapMs:cs.peakTabs!==null?cs.concurrentTabsMs:null,slowest:callbacks.sort((a,b)=>b.d-a.d).slice(0,10).map(x=>({endTs:x.b,wallMs:x.d,operation:x.operation,approxBytes:x.bytes,forwardingTabScoped:x.tab!==null}))},inputOverlap:{measured:input.length,missingOrZeroWait:missingInputIntervals,sameDocument,otherTab,unknownScope,noObservedOverlap,slowest},observerByWorkload,comparisonBins:{widthMs:BIN,limit:MAX_BINS,firstBinTs:Number.isFinite(firstBin)?firstBin:null,lastBinExclusiveTs:Number.isFinite(lastBin)?lastBin:null,rows:[...bins.values()].filter(b=>b.retainedObservations>0).sort((a,b)=>a.startTs-b.startTs).map(b=>({...b,longTaskMs:round(b.longTaskMs)}))},note:'Only retained observations. Startup activity groups are separated by gaps greater than five seconds; report the busiest sliding five-second start window in each group. They are not active-tab inventories. First observed critical-pass ends are not guaranteed to be the first execution. Analysis windows can overlap and must not be added. Long Task interval union is elapsed observed renderer-task coverage, not CPU or freeze duration. Storage intervals are estimated from reported callback-wait completion time and duration; forwarding tabs are not storage executors; no attribution to browser internals. Input overlap is temporal, not causal. DOM observer visibility is at flush observation. UTC bins contain retained activity only, not a completeness guarantee.'};
   }
+  // Explicit sampled QoL counters; never add repeated snapshots or treat waits as CPU.
+  const coordinationKeys=['optionalStartupBatchGrants','optionalStartupBatchBypasses','optionalStartupWaitMs','researchSlowDeferrals','researchSlowWaitMs'];
+  function coordinationSample(e){
+    if(e?.type!=='qol'||e.subtype!=='metrics')return null;
+    const src=e.payload?.counters?.scheduler, compact=e.payload?.startupCoordination, out={};
+    for(const k of coordinationKeys){
+      const values=[src?.[k],compact?.[k]].filter(v=>v!==undefined);
+      if(!values.length)continue;
+      const valid=v=>k.endsWith('Ms')?n(v)!==null&&v<=Number.MAX_SAFE_INTEGER:count(v)!==null;
+      if(values.every(valid)&&values.every(v=>v===values[0]))out[k]=values[0];
+    }
+    return Object.keys(out).length?out:null;
+  }
+  function confirmationMode(p){return p?.confirmationMode===undefined?undefined:p.confirmationMode==='async-ui'?'async-ui':'other';}
+  // Passive evidence only: never intercept dialogs, change capture or infer CPU use.
+  function startupAndDialogEvidence(events){
+    const validTs=v=>typeof v==='number'&&Number.isFinite(v)&&v>=946684800000&&v<=4102444800000;
+    const scope=e=>Number.isSafeInteger(e.tabId)&&e.tabId>=0&&typeof e.pageId==='string'&&e.pageId.length>0&&e.pageId.length<=256?JSON.stringify([e.tabId,e.pageId]):null;
+    const starts=new Map(),handlers=new Map(),confirmations=[],tasks=new Map(),asyncGroups=new Map(),coordination={};
+    for(const k of coordinationKeys)coordination[k]={samples:0,maximumReported:null};
+    let invalidAsyncRows=0,asyncLaunchRows=0,otherModeRows=0,coordinationRows=0;
+    let unscopedStarts=0,invalidConfirmations=0,duplicateConfirmations=0,missingLaunchEvidence=0,ambiguousLaunchEvidence=0,unmatchedTasks=0,ambiguousTasks=0;
+    const trace=e=>{const d=scope(e);return d&&e.traceProtocol==='dragon-spicychat-qol-diagnostics-v2'&&Number.isSafeInteger(e.qolTraceGroup)&&e.qolTraceGroup>=0&&Number.isSafeInteger(e.traceSeq)&&e.traceSeq>0?JSON.stringify([d,e.qolTraceGroup,e.traceSeq]):null;};
+    const push=(m,k,v)=>{const rows=m.get(k)||[];rows.push(v);m.set(k,rows);};
+    for(const e of events){
+      const d=scope(e);
+      const counters=coordinationSample(e);if(counters){coordinationRows++;for(const [k,v] of Object.entries(counters)){const r=coordination[k];r.samples++;r.maximumReported=Math.max(r.maximumReported??0,v);}}
+      if(e.type==='lifecycle'&&e.subtype==='page-start'){
+        if(!d||!validTs(e.ts)){unscopedStarts++;continue;}const old=starts.get(d);if(!old||e.ts<old.t)starts.set(d,{t:e.ts,tab:e.tabId,visibility:['visible','hidden'].includes(e.interaction?.visibilityState)?e.interaction.visibilityState:'unknown'});
+      }else if(e.type==='qol'&&e.feature==='research-export'&&['confirmation-opened','confirmation-closed'].includes(e.subtype)){
+        const key=trace(e),t=e.sourceTs,mode=confirmationMode(e.payload);
+        if(!key||!validTs(t)||mode==='other'){invalidAsyncRows++;continue;}
+        const group=JSON.stringify([d,e.qolTraceGroup]);
+        push(asyncGroups,group,{key,t,seq:e.traceSeq,kind:e.subtype,mode});
+      }else if(e.type==='qol'&&e.feature==='research-export'&&['launch-handler-entered','launch-confirmed'].includes(e.subtype)){
+        const key=trace(e),t=e.sourceTs,action=e.payload?.action;
+        const mode=confirmationMode(e.payload);
+        if(e.subtype==='launch-handler-entered'){if(key&&validTs(t)&&action==='speed')push(handlers,key,{t,mode});continue;}
+        if(mode==='async-ui'){asyncLaunchRows++;continue;}if(mode==='other'){otherModeRows++;continue;}
+        const ms=e.payload?.confirmationWallMs;
+        if(!key||!validTs(t)||action!=='speed'||typeof ms!=='number'||!Number.isFinite(ms)||ms<0||ms>86400000||!validTs(t-ms)){invalidConfirmations++;continue;}
+        confirmations.push({key,prev:trace({...e,traceSeq:e.traceSeq-1}),d,t,ms});
+      }else if(e.type==='performance'&&e.subtype==='long-task'&&d){
+        const a=e.entryStartTs,b=e.entryEndTs,ms=e.durationMs;
+        if(validTs(a)&&validTs(b)&&typeof ms==='number'&&Number.isFinite(ms)&&ms>=50&&b>a&&Math.abs(b-a-ms)<=2)push(tasks,d,{a,b,ms});
+      }
+    }
+    const sorted=[...starts.values()].sort((a,b)=>a.t-b.t),active=new Map();let left=0,best=null;
+    for(let right=0;right<sorted.length;right++){
+      const row=sorted[right];active.set(row.tab,(active.get(row.tab)||0)+1);
+      while(row.t-sorted[left].t>30000){const k=sorted[left++].tab,n=active.get(k)-1;if(n)active.set(k,n);else active.delete(k);}
+      if(!best||active.size>best.distinctTabs||active.size===best.distinctTabs&&right-left+1>best.documents)best={left,right,distinctTabs:active.size,documents:right-left+1};
+    }
+    let peak=null;if(best){const rows=sorted.slice(best.left,best.right+1),visibility={visible:0,hidden:0,unknown:0};for(const r of rows)visibility[r.visibility]++;peak={firstStartTs:rows[0].t,lastStartTs:rows.at(-1).t,spanMs:rows.at(-1).t-rows[0].t,distinctTabs:best.distinctTabs,documents:best.documents,documentStartVisibility:visibility};}
+    const seen=new Map();for(const x of confirmations)push(seen,x.key,x);
+    const proposed=[];
+    for(const rows of seen.values()){
+      if(rows.length!==1){duplicateConfirmations+=rows.length;continue;}
+      const x=rows[0],hs=handlers.get(x.prev)||[];
+      if(!hs.length){missingLaunchEvidence++;continue;}if(hs.length!==1){ambiguousLaunchEvidence++;continue;}
+      const a=x.t-x.ms;if(hs[0].mode!==undefined||Math.abs(hs[0].t-a)>5){missingLaunchEvidence++;continue;}
+      const hits=(tasks.get(x.d)||[]).filter(h=>Math.abs(h.a-a)<=5&&Math.abs(h.b-x.t)<=5&&Math.abs(h.ms-x.ms)<=5);
+      if(!hits.length){unmatchedTasks++;continue;}if(hits.length!==1){ambiguousTasks++;continue;}
+      proposed.push({x,h:hits[0]});
+    }
+    const used=new Map();for(const r of proposed)push(used,r.h,r);
+    const matches=[];for(const rows of used.values()){if(rows.length!==1){ambiguousTasks+=rows.length;continue;}const {x,h}=rows[0];matches.push({confirmationStartTs:x.t-x.ms,confirmationEndTs:x.t,confirmationWallMs:x.ms,longTaskStartTs:h.a,longTaskEndTs:h.b,longTaskMs:h.ms});}
+    // Do not match async intervals to Long Tasks, even if timestamps coincide.
+    // Pair only unambiguous single-open/single-close sequences in the same trace group.
+    let asyncPairs=0,asyncUnpairedRows=0,asyncAmbiguousRows=0,asyncMaxWallMs=null;
+    for(const rows of asyncGroups.values()){
+      const identities=new Set(rows.map(r=>r.key));if(identities.size!==rows.length){asyncAmbiguousRows+=rows.length;continue;}
+      rows.sort((a,b)=>a.t-b.t||a.seq-b.seq);let pending=[];
+      for(const r of rows){
+        if(r.kind==='confirmation-opened'){pending.push(r);continue;}
+        if(!pending.length){asyncUnpairedRows++;continue;}
+        if(pending.length!==1){asyncAmbiguousRows+=pending.length+1;pending=[];continue;}
+        const a=pending.pop(),ms=r.t-a.t;
+        if((a.mode!=='async-ui'&&r.mode!=='async-ui')||ms<0||ms>86400000){asyncUnpairedRows+=2;continue;}
+        asyncPairs++;asyncMaxWallMs=Math.max(asyncMaxWallMs??0,ms);
+      }
+      asyncUnpairedRows+=pending.length;
+    }
+    return {schemaVersion:1,startup:{windowMs:30000,uniqueScopedDocumentStarts:starts.size,unscopedStarts,peak},blockingConfirmation:{validScopedRows:confirmations.length,invalidConfirmations,duplicateConfirmations,missingLaunchEvidence,ambiguousLaunchEvidence,unmatchedTasks,ambiguousTasks,matchedLongTasks:matches.length,matchedLongTaskMs:sum(matches,x=>x.longTaskMs)??0,recentMatches:matches.sort((a,b)=>b.confirmationEndTs-a.confirmationEndTs).slice(0,20)},asyncConfirmation:{pairedIntervals:asyncPairs,maximumDecisionWallMs:asyncMaxWallMs,unpairedRows:asyncUnpairedRows,ambiguousRows:asyncAmbiguousRows,invalidRows:invalidAsyncRows,explicitAsyncLaunchRows:asyncLaunchRows,otherModeLaunchRows:otherModeRows},intentionalScheduling:{sampleRows:coordinationRows,fields:coordination},note:'Retained observations only. Async decision wall times and sampled scheduling counters are not computational stalls; counter maxima are not totals or deltas. Startup peak counts distinct tabs in a sliding 30-second window, not active tab count or verified restore. Confirmation candidates require unique consecutive same-document QoL v2 trace markers and a unique matching Long Task interval (5 ms tolerance). This is temporal evidence, not proof of a native dialog or CPU attribution; raw Long Task totals remain unchanged.'};
+  }
+  // Report-only multi-tab evidence. All output labels are fixed; scope keys are
+  // internal only. Never infer OS process membership, CPU or memory ownership.
+  const lifecycleCounterKeys=['hiddenSkips','optionalHiddenModuleDeferrals','optionalHydrationModuleDeferrals','optionalStartupBatchGrants','optionalStartupBatchBypasses','optionalStartupWaitMs','optionalStartupRecencyWaitMs','researchSlowDeferrals','researchSlowWaitMs'];
+  const positiveDeferralKeys=['hiddenSkips','optionalHiddenModuleDeferrals','optionalHydrationModuleDeferrals','researchSlowDeferrals'];
+  const stateLabels=['focused','visible-unfocused','visible-focus-unknown','hidden','unknown'];
+  const linkLabels=['trace-received','handshake-only','no-response'];
+  const validTime=v=>Number.isSafeInteger(v)&&v>0&&v<=253402300799999;
+  const scopeKey=e=>Number.isSafeInteger(e?.tabId)&&e.tabId>=0&&typeof e.pageId==='string'&&e.pageId.length>0&&e.pageId.length<=256&&!/^\[.*\]$/.test(e.pageId)?JSON.stringify([e.tabId,e.pageId]):null;
+  function visibilitySample(e){
+    const a=e?.interaction,b=e?.type==='qol'&&e.subtype==='metrics'?lifecycleSample(e)?.environment:null;
+    const v=[a?.visibilityState,b?.visibilityState,e?.visibilityState].filter(x=>x!==undefined&&x!==null);
+    if(!v.length||!v.every(x=>x===v[0])||!['hidden','visible'].includes(v[0]))return 'unknown';
+    if(typeof a?.hidden==='boolean'&&a.hidden!==(v[0]==='hidden'))return 'unknown';
+    if(v[0]==='hidden')return 'hidden';
+    const f=[a?.windowFocused,a?.documentHasFocus,b?.focused].filter(x=>typeof x==='boolean');
+    return f.length&&f.every(x=>x===true)?'focused':f.length&&f.every(x=>x===false)?'visible-unfocused':'visible-focus-unknown';
+  }
+  function lifecycleSample(e){
+    if(e?.type!=='qol')return null;
+    const p=e.payload||{},out={};
+    if(e.subtype==='metrics'){
+      const src=p.counters?.scheduler,compact=p.lifecycleEvidence?.counters,values={};
+      for(const k of lifecycleCounterKeys){const a=[src?.[k],compact?.[k]].filter(x=>x!==undefined);if(a.length&&a.every(v=>k.endsWith('Ms')?n(v)!==null&&v<=Number.MAX_SAFE_INTEGER:count(v)!==null)&&a.every(v=>v===a[0]))values[k]=a[0];}
+      if(Object.keys(values).length)out.counters=values;
+      const env=p.environment,prior=p.lifecycleEvidence?.environment,envOut={};
+      for(const [k,ok] of [['visibilityState',v=>['visible','hidden'].includes(v)],['focused',v=>typeof v==='boolean']]){const a=[env?.[k],prior?.[k]].filter(x=>x!==undefined);if(a.length&&a.every(ok)&&a.every(v=>v===a[0]))envOut[k]=a[0];}
+      if(Object.keys(envOut).length)out.environment=envOut;
+    }
+    // The currently verified producer reports present/active on handshake.
+    // Future state names are not silently interpreted as suspension/failure.
+    if(e.subtype==='handshake'){
+      const presence=p.presenceState??p.lifecycleEvidence?.presenceState,run=p.runState??p.lifecycleEvidence?.runState;
+      if(presence!==undefined)out.presenceState=presence==='present'?'present':'other';
+      if(run!==undefined)out.runState=run==='active'?'active':'other';
+    }
+    return Object.keys(out).length?out:null;
+  }
+  function resourceEvidence(e){
+    if(e?.type!=='performance'||!['resource','resource-summary'].includes(e.subtype)||e.workerRole)return null;
+    let host='';try{host=e.subtype==='resource'?new URL(e.name).hostname.toLowerCase():typeof e.host==='string'?e.host.toLowerCase():'';}catch(_){}
+    const named=host==='announcekit.co'||host.endsWith('.announcekit.co')||host==='announcekit.app'||host.endsWith('.announcekit.app')?'announcekit':host==='cloudflare.com'||host.endsWith('.cloudflare.com')||host==='cloudflareinsights.com'||host.endsWith('.cloudflareinsights.com')?'cloudflare':'other-third-party';
+    if(e.thirdParty!==true)return null;
+    const initiator=['iframe','frame'].includes(e.initiatorType)?'frame':['script','img','link','fetch','xmlhttprequest','beacon'].includes(e.initiatorType)?e.initiatorType:'other-or-unknown';
+    const batch=e.subtype==='resource-summary',requests=batch?count(e.requests):1;
+    if(requests===null||requests===0)return null;
+    return {hostGroup:named,initiator,representation:batch?'summary':'individual',requests,reportedTransferBytes:n(batch?e.totalTransferSize:e.transferSize),reportedDurationMs:n(batch?e.totalDurationMs:e.durationMs)};
+  }
+  function multiTabEvidence(events){
+    const blank=()=>({longTaskRows:0,longTaskMs:0,frameRows:0,frameBlockingSamples:0,frameBlockingMs:null,mutationBatches:0,observerCallbackSamples:0,observerCallbacks:null,observerWallSamples:0,observerWallMs:null,pressureSamples:0,freshFullSamples:0,peakHeapBytes:null,peakDomElements:null,qolMetricRows:0,qolDeferralEvidenceRows:0});
+    const byState=Object.fromEntries(stateLabels.map(k=>[k,blank()])),docs=new Map(),resources=new Map(),lifecycle={metricRows:0,handshakeRows:0,activeHandshakeRows:0,otherRunStateRows:0,linkStatusRows:Object.fromEntries(linkLabels.map(k=>[k,0])),unknownLinkStatusRows:0,pageFreezeRows:0,pageResumeRows:0,fields:Object.fromEntries(lifecycleCounterKeys.map(k=>[k,{samples:0,maximumReported:null,positiveSamples:0}]))};
+    let unscopedRows=0,invalidTaskRows=0,invalidFrameRows=0,unscopedResourceRows=0,resourceRows=0;
+    const measure=(r,k,v)=>{if(n(v)!==null){r[k]=(r[k]??0)+v;}};
+    const fresh=e=>e.pressureSampleMode==='full'&&e.pressureCacheDecision!=='reused';
+    const pressure=e=>({t:e.ts,state:visibilitySample(e),heap:n(e.jsHeapUsedBytes),dom:count(e.domElements),messages:count(e.mountedMessages),messageKind:['chat','story'].includes(e.mountedMessageKind)?e.mountedMessageKind:null});
+    const lifecycleTypes=new Set(['page-start','visibility-change','page-freeze','page-resume','page-hide','page-show','route-change','recording-boundary']);
+    for(const e of events){
+      if(!e||typeof e!=='object')continue;
+      const p=e.type==='performance',q=e.type==='qol',l=e.type==='lifecycle',s=e.subtype;
+      const relevant=(p&&['long-task','long-animation-frame','page-pressure','resource','resource-summary','qol-trace-link-status','slow-input-event'].includes(s))||(q&&['metrics','handshake'].includes(s))||(l&&lifecycleTypes.has(s))||(e.type==='dom'&&s==='mutation-batch');
+      if(!relevant)continue;
+      const key=scopeKey(e),time=validTime(e.ts),v=visibilitySample(e),row=byState[v];let d=null;
+      if(key&&time){d=docs.get(key);if(!d){d={ordinal:docs.size+1,first:e.ts,last:e.ts,bins:new Map(),timeline:[],hiddenTasks:0,hiddenTaskMs:0,resourceRows:0,lifecycleMetricRows:0,positiveDeferralRows:0,activeHandshakes:0,links:new Set()};docs.set(key,d);}d.first=Math.min(d.first,e.ts);d.last=Math.max(d.last,e.ts);}else unscopedRows++;
+      if(p&&s==='long-task'){
+        if(n(e.durationMs)===null||e.durationMs<50){invalidTaskRows++;continue;}row.longTaskRows++;row.longTaskMs+=e.durationMs;
+        if(d&&v!=='hidden'&&v!=='unknown'&&n(e.entryStartTs)!==null&&n(e.entryEndTs)!==null&&e.entryEndTs>=e.entryStartTs&&e.entryEndTs<=e.ts&&Math.abs(e.entryEndTs-e.entryStartTs-e.durationMs)<=2)d.timeline.push({kind:'task',t:e.ts,start:e.entryStartTs,end:e.entryEndTs,ms:e.durationMs});
+        if(d&&v==='hidden'){d.hiddenTasks++;d.hiddenTaskMs+=e.durationMs;const t=Number.isFinite(e.entryStartTs)&&e.entryStartTs>0&&e.entryStartTs<=e.ts?e.entryStartTs:e.ts,bin=Math.floor(t/60000)*60000,b=d.bins.get(bin)||{startTs:bin,rows:0,ms:0};b.rows++;b.ms+=e.durationMs;d.bins.set(bin,b);}
+      }else if(p&&s==='long-animation-frame'){
+        if(n(e.durationMs)===null||e.durationMs<50){invalidFrameRows++;continue;}row.frameRows++;if(n(e.blockingDurationMs)!==null){row.frameBlockingSamples++;measure(row,'frameBlockingMs',e.blockingDurationMs);}
+      }else if(p&&s==='slow-input-event'){
+        if(d&&n(e.entryStartTs)!==null&&e.entryStartTs<=e.ts&&n(e.inputDelayMs)!==null)d.timeline.push({kind:'input',t:e.ts,start:e.entryStartTs,delay:e.inputDelayMs});
+      }else if(p&&s==='page-pressure'){
+        row.pressureSamples++;
+        if(fresh(e)){row.freshFullSamples++;const x=pressure(e);if(x.heap!==null)row.peakHeapBytes=Math.max(row.peakHeapBytes??0,x.heap);if(x.dom!==null)row.peakDomElements=Math.max(row.peakDomElements??0,x.dom);if(d)d.timeline.push({kind:'pressure',...x});}
+      }else if(e.type==='dom'&&s==='mutation-batch'){
+        row.mutationBatches++;if(count(e.stats?.observerCallbacks)!==null){row.observerCallbackSamples++;measure(row,'observerCallbacks',e.stats.observerCallbacks);}if(n(e.stats?.inspectorObserverWallMs)!==null){row.observerWallSamples++;measure(row,'observerWallMs',e.stats.inspectorObserverWallMs);}
+      }else if(q&&['metrics','handshake'].includes(s)){
+        const x=lifecycleSample(e);if(s==='metrics'){row.qolMetricRows++;if(x?.counters){lifecycle.metricRows++;if(d)d.lifecycleMetricRows++;if(positiveDeferralKeys.some(k=>x.counters[k]>0)){row.qolDeferralEvidenceRows++;if(d)d.positiveDeferralRows++;}for(const [k,value] of Object.entries(x.counters)){const f=lifecycle.fields[k];f.samples++;f.maximumReported=Math.max(f.maximumReported??0,value);if(value>0)f.positiveSamples++;}}}
+        else {lifecycle.handshakeRows++;if(x?.runState==='active'&&x?.presenceState==='present'){lifecycle.activeHandshakeRows++;if(d)d.activeHandshakes++;if(d&&e.payload?.reason==='visible')d.timeline.push({kind:'handshake',t:e.ts});}else if(x?.runState==='other')lifecycle.otherRunStateRows++;}
+      }else if(p&&s==='qol-trace-link-status'){
+        if(linkLabels.includes(e.status)){lifecycle.linkStatusRows[e.status]++;if(d)d.links.add(e.status);}else lifecycle.unknownLinkStatusRows++;
+      }else if(l&&lifecycleTypes.has(s)){
+        if(s==='page-freeze')lifecycle.pageFreezeRows++;if(s==='page-resume')lifecycle.pageResumeRows++;
+        if(d){if(['page-start','visibility-change','page-show','page-resume'].includes(s)){const vis=v==='hidden'?'hidden':v.startsWith('visible-')||v==='focused'?'visible':'unknown';d.timeline.push({kind:'visibility',t:e.ts,vis,subtype:s});}
+          else d.timeline.push({kind:'boundary',t:e.ts});}
+      }else if(p&&['resource','resource-summary'].includes(s)){
+        const x=resourceEvidence(e);if(!x)continue;resourceRows++;if(d)d.resourceRows++;else unscopedResourceRows++;
+        const k=JSON.stringify([x.hostGroup,x.initiator,x.representation]),r=resources.get(k)||{hostGroup:x.hostGroup,initiator:x.initiator,representation:x.representation,rows:0,reportedRequests:0,transferSamples:0,reportedTransferBytes:null,durationSamples:0,reportedDurationMs:null};r.rows++;r.reportedRequests+=x.requests;if(x.reportedTransferBytes!==null){r.transferSamples++;measure(r,'reportedTransferBytes',x.reportedTransferBytes);}if(x.reportedDurationMs!==null){r.durationSamples++;measure(r,'reportedDurationMs',x.reportedDurationMs);}resources.set(k,r);
+      }
+    }
+    const reactivation={beforeWindowMs:600000,afterWindowMs:120000,nearPairWindowMs:30000,postActivityWindowMs:30000,observedHiddenToVisibleTransitions:0,pairedFreshPressureTransitions:0,nearPairedFreshPressureTransitions:0,observedFreshAfter:0,missingBefore:0,missingAfter:0,ambiguousTimestampRows:0,afterSampleDelays:[],visibleActiveHandshakeDelays:[],postTaskWindows:[],postInputWindows:[],metrics:{heapBytes:[],domElements:[],mountedMessages:[]},recent:[]},growth=[],background=[];let growthComparable=0,growthMissing=0;
+    const addPair=(before,after,r)=>{reactivation.pairedFreshPressureTransitions++;if(r.beforeAgeMs<=30000&&r.afterDelayMs<=30000)reactivation.nearPairedFreshPressureTransitions++;for(const [name,k] of [['heapBytes','heap'],['domElements','dom'],['mountedMessages','messages']]){if(before[k]===null||after[k]===null||(k==='messages'&&(!before.messageKind||before.messageKind!==after.messageKind)))continue;const a=before[k],b=after[k];reactivation.metrics[name].push({before:a,after:b,delta:b-a});r[name]={before:a,after:b,delta:b-a};}};
+    for(const d of docs.values()){
+      let peak=null,flagged=0;for(const b of d.bins.values()){if(b.rows>=3&&b.ms>=250){flagged++;if(!peak||b.ms>peak.ms)peak=b;}}if(peak)background.push({documentOrdinal:d.ordinal,firstObservedTs:d.first,lastObservedTs:d.last,hiddenLongTaskRows:d.hiddenTasks,hiddenLongTaskMs:d.hiddenTaskMs,flaggedMinuteBins:flagged,peakMinute:peak});
+      const timeline=d.timeline.sort((a,b)=>a.t-b.t),firstHeap=timeline.find(x=>x.kind==='pressure'&&x.heap!==null),lastHeap=timeline.findLast(x=>x.kind==='pressure'&&x.heap!==null);
+      if(firstHeap&&lastHeap&&lastHeap.t>firstHeap.t){growthComparable++;growth.push({documentOrdinal:d.ordinal,firstTs:firstHeap.t,lastTs:lastHeap.t,firstHeapBytes:firstHeap.heap,lastHeapBytes:lastHeap.heap,deltaHeapBytes:lastHeap.heap-firstHeap.heap,freshHeapSamples:timeline.filter(x=>x.kind==='pressure'&&x.heap!==null).length,boundaryRows:timeline.filter(x=>x.kind==='boundary'||x.kind==='visibility'&&x.subtype!=='visibility-change').length});}else growthMissing++;
+      let state='unknown',before=null,pending=null;
+      const endPending=()=>{if(!pending)return;const x=pending,r={documentOrdinal:d.ordinal,transitionTs:x.t,beforeAgeMs:x.before?x.t-x.before.t:null,afterDelayMs:x.after?x.after.t-x.t:null,activeHandshakeDelayMs:x.handshake,postLongTaskRows:x.taskRows,postLongTaskMs:x.taskRows?x.taskMs:null,postSlowInputRows:x.inputRows,postMaxInputDelayMs:x.maxInputDelay};
+        if(!x.after)reactivation.missingAfter++;else {reactivation.observedFreshAfter++;reactivation.afterSampleDelays.push(r.afterDelayMs);if(x.before)addPair(x.before,x.after,r);}
+        if(x.handshake!==null)reactivation.visibleActiveHandshakeDelays.push(x.handshake);if(x.taskRows)reactivation.postTaskWindows.push({rows:x.taskRows,ms:x.taskMs});if(x.inputRows)reactivation.postInputWindows.push({rows:x.inputRows,maxDelayMs:x.maxInputDelay});reactivation.recent.push(r);pending=null;};
+      for(let i=0;i<timeline.length;){let j=i+1;while(j<timeline.length&&timeline[j].t===timeline[i].t)j++;const rows=timeline.slice(i,j),t=rows[0].t,markers=rows.filter(x=>['visibility','boundary'].includes(x.kind)),samples=rows.filter(x=>x.kind==='pressure');i=j;
+        if(pending&&t-pending.t>120000)endPending();
+        // Same-time competing markers or multiple pressure samples cannot establish order.
+        if(markers.length>1||samples.length>1){reactivation.ambiguousTimestampRows+=rows.length;endPending();state='unknown';before=null;continue;}
+        if(markers.length){const m=markers[0];if(rows.length>1)reactivation.ambiguousTimestampRows+=rows.length-1;
+          if(m.kind==='boundary'){endPending();state='unknown';before=null;continue;}
+          if(m.subtype==='visibility-change'&&state==='hidden'&&m.vis==='visible'){endPending();reactivation.observedHiddenToVisibleTransitions++;const prior=before&&t>before.t&&t-before.t<=600000?before:null;if(!prior)reactivation.missingBefore++;pending={t,before:prior,after:null,handshake:null,taskRows:0,taskMs:0,inputRows:0,maxInputDelay:null};}
+          else if(m.vis!=='visible'||m.subtype!=='visibility-change'){endPending();}
+          if(m.vis!==state||m.subtype!=='visibility-change')before=null;state=m.vis;continue;
+        }
+        const x=samples[0];if(x){if(state==='hidden'&&x.state==='hidden')before=x;if(pending&&!pending.after&&state==='visible'&&['focused','visible-unfocused','visible-focus-unknown'].includes(x.state)&&t>pending.t)pending.after=x;}
+        if(!pending||state!=='visible'||t<=pending.t)continue;
+        for(const r of rows){if(r.kind==='handshake'&&pending.handshake===null)pending.handshake=t-pending.t;
+          if(t-pending.t<=30000&&r.kind==='task'&&r.start>=pending.t&&r.end<=pending.t+30000){pending.taskRows++;pending.taskMs+=r.ms;}
+          if(t-pending.t<=30000&&r.kind==='input'&&r.start>=pending.t&&r.start<=pending.t+30000){pending.inputRows++;pending.maxInputDelay=Math.max(pending.maxInputDelay??0,r.delay);}}
+      }
+      endPending();
+    }
+    const median=a=>{if(!a.length)return null;const b=a.slice().sort((x,y)=>x-y),i=Math.floor(b.length/2);return b.length%2?b[i]:(b[i-1]+b[i])/2;};
+    for(const [k,a] of Object.entries(reactivation.metrics))reactivation.metrics[k]={pairs:a.length,medianBefore:median(a.map(x=>x.before)),medianAfter:median(a.map(x=>x.after)),medianPairedDelta:median(a.map(x=>x.delta))};
+    for(const key of ['afterSampleDelays','visibleActiveHandshakeDelays']){const a=reactivation[key];reactivation[key]={samples:a.length,medianMs:median(a),maximumMs:a.length?max(a,x=>x):null};}
+    reactivation.postTaskWindows={windowsWithRetainedTasks:reactivation.postTaskWindows.length,medianObservedTaskMs:median(reactivation.postTaskWindows.map(x=>x.ms))};
+    reactivation.postInputWindows={windowsWithRetainedSlowInputs:reactivation.postInputWindows.length,medianWindowMaxInputDelayMs:median(reactivation.postInputWindows.map(x=>x.maxDelayMs))};
+    reactivation.recent.sort((a,b)=>b.transitionTs-a.transitionTs);reactivation.recent=reactivation.recent.slice(0,20);
+    const documentCoverage={withSchedulerSamples:0,withPositiveDeferralSamples:0,withExplicitActiveHandshake:0,withTraceReceived:0,withNoResponse:0,withBothTraceReceivedAndNoResponse:0,withPositiveDeferralsAndTraceReceived:0};
+    for(const d of docs.values()){if(d.lifecycleMetricRows)documentCoverage.withSchedulerSamples++;if(d.positiveDeferralRows)documentCoverage.withPositiveDeferralSamples++;if(d.activeHandshakes)documentCoverage.withExplicitActiveHandshake++;if(d.links.has('trace-received'))documentCoverage.withTraceReceived++;if(d.links.has('no-response'))documentCoverage.withNoResponse++;if(d.links.has('trace-received')&&d.links.has('no-response'))documentCoverage.withBothTraceReceivedAndNoResponse++;if(d.positiveDeferralRows&&d.links.has('trace-received'))documentCoverage.withPositiveDeferralsAndTraceReceived++;}
+    const growthPositive=growth.filter(x=>x.deltaHeapBytes>0),growthNegative=growth.filter(x=>x.deltaHeapBytes<0);
+    return {schemaVersion:1,scopedDocuments:docs.size,unscopedRows,byState,invalidTaskRows,invalidFrameRows,backgroundActivity:{basis:'hidden-at-observation',minuteMs:60000,minimumTaskRows:3,minimumTaskMs:250,flaggedDocuments:background.length,top:background.sort((a,b)=>b.peakMinute.ms-a.peakMinute.ms||a.documentOrdinal-b.documentOrdinal).slice(0,20)},qolLifecycle:{...lifecycle,documentCoverage,adaptiveLifecycleState:'not-verified',note:'Existing handshake, trace link and intentional deferral samples only. Positive deferral samples and link states can coexist in a document and do not establish simultaneity. Counter maxima are not totals; absence, no-response or handshake-only is not proof of failure or intentional suspension. Browser freeze/resume markers are not QoL suspension. Future adaptive lifecycle fields require verified producer semantics.'},reactivation,thirdPartyResources:{rows:resourceRows,unscopedRows:unscopedResourceRows,groups:[...resources.values()].sort((a,b)=>a.hostGroup.localeCompare(b.hostGroup)||a.initiator.localeCompare(b.initiator)||a.representation.localeCompare(b.representation)),note:'Top-document Resource Timing observations only. Individual outliers and aggregates can overlap; never add representations. Frame initiator means a resource attributed to frame/iframe initiation, not a live frame count. Zero transfer may be cache or unavailable timing. No iframe census or shared-process ownership.'},memoryGrowth:{comparableDocuments:growthComparable,documentsWithoutComparableFreshHeap:growthMissing,positiveDeltaDocuments:growthPositive.length,negativeDeltaDocuments:growthNegative.length,unchangedDocuments:growth.length-growthPositive.length-growthNegative.length,medianPairedDeltaBytes:median(growth.map(x=>x.deltaHeapBytes)),topGrowth:growthPositive.sort((a,b)=>b.deltaHeapBytes-a.deltaHeapBytes||a.documentOrdinal-b.documentOrdinal).slice(0,20),note:'First/last fresh full page-pressure heap samples in the same document. Boundaries and native workload can confound comparisons; growth is not a leak. Browser JS heap may be shared across documents; never sum as process memory.'},note:'Visibility/focus at capture, not necessarily throughout task intervals. Long Task and animation frame observations can overlap; never add their durations as CPU. Background candidates are fixed UTC minute bins, not continuous activity. Missing samples are not zero activity. Reactivation pressure pairs are observational, same-document, within ten minutes before and two minutes after (existing hidden/visible pressure sampling cadence), near pairs within 30 seconds on either side reported separately; no intervening retained boundary. Post-activation activity uses a separate 30-second window. Observation delays are not restoration latency. No OS process/PID, shared-process memory or true CPU measurement is available.'};
+  }
   function commonWorkloadWindows(a,b){
     const rows=meta=>{const w=meta?.fullCaptureVersions?.summary?.cumulativeWorkload?.comparisonBins;if(w?.widthMs!==300000||!Array.isArray(w.rows)||w.rows.length>576)return null;const m=new Map();for(const r of w.rows){if(!Number.isSafeInteger(r?.startTs)||r.startTs%300000||count(r.retainedObservations)===null||!r.retainedObservations||n(r.longTaskMs)===null||count(r.longTasksStarted)===null||count(r.missingTaskIntervals)===null||m.has(r.startTs))return null;m.set(r.startTs,r);}return m;};
     const x=rows(a),y=rows(b);if(!x||!y)return null;const keys=[...x.keys()].filter(k=>y.has(k)).sort((a,b)=>a-b);return {commonBins:keys.length,windowMs:keys.length*300000,firstTs:keys[0]??null,lastExclusiveTs:keys.length?keys.at(-1)+300000:null,baselineLongTasks:keys.length?sum(keys,k=>x.get(k).longTasksStarted):null,candidateLongTasks:keys.length?sum(keys,k=>y.get(k).longTasksStarted):null,baselineLongTaskMs:keys.length?sum(keys,k=>x.get(k).longTaskMs):null,candidateLongTaskMs:keys.length?sum(keys,k=>y.get(k).longTaskMs):null,baselineMissingTaskIntervals:keys.length?sum(keys,k=>x.get(k).missingTaskIntervals):null,candidateMissingTaskIntervals:keys.length?sum(keys,k=>y.get(k).missingTaskIntervals):null,note:'Common five-minute UTC bins with retained activity in both files, possibly non-contiguous. Excludes partial edge bins. No inference of complete coverage or same browser/profile.'};
   }
-  return {selfSample,project,coverage,retentionAccounting,selfPerformance,comparison,workload,commonWorkloadWindows,storageForwardingScope};
+  return {selfSample,project,coverage,retentionAccounting,selfPerformance,comparison,workload,commonWorkloadWindows,storageForwardingScope,startupAndDialogEvidence,coordinationSample,confirmationMode,multiTabEvidence,lifecycleSample};
 })();

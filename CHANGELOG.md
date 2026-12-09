@@ -1,3 +1,9 @@
+## 0.1.31
+- Add passive multi-tab evidence for visibility/focus cohorts, hidden Long Task clusters, QoL scheduler deferrals and link coverage, tab reactivation pressure pairs, third-party Resource Timing representations and same-document sampled heap growth. Separate absent evidence, intentional waiting and native page freeze/resume from confirmed runtime failure; do not infer shared process CPU/memory or live frame counts. No new observers, polling, permissions, database migration or native requests.
+- Synchronize manifest, receiver, content, bridge, exporter and displayed version stamps to 0.1.31; preserve retained source stamps.
+- Distinguish explicit asynchronous Research Export decision intervals and optional startup / Research Export scheduling counter samples from legacy blocking-confirmation candidates. Preserve raw Long Task totals; report sampled maxima without summing cumulative waits. No additional capture or polling.
+- Report the peak distinct-tab startup window over 30 seconds and strict same-document Speed Export confirmation/Long Task matches using retained evidence only. Keep original Long Task totals and startup diagnostics unchanged; no new capture or polling.
+
 ## 0.1.30
 - Count committed automatic retention pruning transactionally from upgrade/clear onward; historical deletions remain unknown. Keep the existing cap, marker preservation and cleanup cadence. Include tracking bounds in the same readonly export snapshot.
 - Reuse bounded pure export field-name privacy rules without caching payload values; keep event bytes and all existing privacy rules unchanged.

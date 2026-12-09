@@ -1,7 +1,7 @@
 /* Source stamps are observations, not a retrospective installation lookup. */
 (function(root){
   'use strict';
-  const EXPORTER_VERSION='0.1.30';
+  const EXPORTER_VERSION='0.1.31';
   const valid=v=>typeof v==='string'&&/^\d{1,5}\.\d{1,5}\.\d{1,5}$/.exec(v)?.[0]===v;
   const stamp=(v,b,kind)=>valid(v)&&typeof b==='string'&&b===`sci-${kind}-${v}-source-v1`?v:null;
   function content(e){return stamp(e?.recordingProducerVersion,e?.recordingProducerBuild,'content');}
