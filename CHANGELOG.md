@@ -1,3 +1,8 @@
+## 0.1.32
+- Add optional, local Inspector recording research evidence extraction for the private Research Analyser. Separate requested model, response engine, explicit model fields, transport outcome, message linkage, native count snapshots, message operations, mounted Story Clock and journal counts, and observed association evidence. No server execution, activation, fallback or completeness inference. No new capture, polling or normal runtime overhead.
+- Preserve standalone generation request metadata in compact projections. Redact message-operation payload text and extracted signals on the exact native message-record route at receipt and export, including older retained exports.
+- Synchronize runtime version stamps; retain existing source stamps on historical records.
+
 ## 0.1.31
 - Add passive multi-tab evidence for visibility/focus cohorts, hidden Long Task clusters, QoL scheduler deferrals and link coverage, tab reactivation pressure pairs, third-party Resource Timing representations and same-document sampled heap growth. Separate absent evidence, intentional waiting and native page freeze/resume from confirmed runtime failure; do not infer shared process CPU/memory or live frame counts. No new observers, polling, permissions, database migration or native requests.
 - Synchronize manifest, receiver, content, bridge, exporter and displayed version stamps to 0.1.31; preserve retained source stamps.

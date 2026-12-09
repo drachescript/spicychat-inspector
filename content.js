@@ -1,8 +1,8 @@
 (() => {
   // Static source stamp: never call the runtime manifest API from an injected
   // page script. The runtime API can disappear after a hot extension reload.
-  const INSPECTOR_VERSION = '0.1.31';
-  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.31-source-v1';
+  const INSPECTOR_VERSION = '0.1.32';
+  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.32-source-v1';
   const PAGE_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   // The main collector and the additive Driver-support probe are two IIFEs in
   // the same content-script world. Link their shutdowns by this *instance-local*

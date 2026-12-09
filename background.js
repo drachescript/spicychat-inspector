@@ -764,8 +764,8 @@ if(typeof module==='object'&&module.exports)module.exports=SCI_MAINTENANCE;
 
 // END GENERATED SCT BACKGROUND MODULES
 
-const RECEIVER_VERSION = '0.1.31';
-const RECEIVER_BUILD = 'sci-receiver-0.1.31-source-v1';
+const RECEIVER_VERSION = '0.1.32';
+const RECEIVER_BUILD = 'sci-receiver-0.1.32-source-v1';
 const DB_NAME = 'spicychat-inspector';
 const DB_VERSION = 3;
 const STORE = 'events';
@@ -1607,9 +1607,25 @@ function sanitizeSearchPayload(value, role) {
   return clean;
 }
 
+// Exact observed native message mutation route: never retain edited message text.
+function isNativeMessageRecordRoute(url){
+  try{const u=new URL(url);return u.origin==='https://prod.nd-api.com'&&/^\/messages\/(?:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|\[(?:UUID|ID)-[1-9]\d{0,8}\])\/?$/i.test(decodeURIComponent(u.pathname));}catch(_){return false;}
+}
+function privateMessageMutationMetadata(value){
+  if(typeof value==='string'){try{value=JSON.parse(value);}catch(_){value=null;}}
+  const out={};if(value&&typeof value==='object'&&!Array.isArray(value)){
+    for(const k of ['id','conversation_id','character_id','prev_id']){const v=value[k];if(v===null||SCIHistoricalModels.identity(v,true))out[k]=v;}
+    for(const k of ['createdAt','updatedAt'])if(Number.isSafeInteger(value[k])&&value[k]>=946684800000&&value[k]<=4102444800000)out[k]=value[k];
+    if(['bot','assistant','user','system'].includes(value.role))out.role=value.role;
+    if(typeof value.is_alternative==='boolean')out.is_alternative=value.is_alternative;
+    if(Object.prototype.hasOwnProperty.call(value,'content'))out.content={redacted:true,kind:'message-content'};
+  }
+  out._inspectorPrivacy={redacted:true,policy:'message-operation-metadata-only'};return out;
+}
 function sanitizeNetworkBodyByEndpoint(value, { url, role, status }) {
   if (value == null) return value;
   const path = networkPathname(url);
+  if(isNativeMessageRecordRoute(url))return privateMessageMutationMetadata(value);
   // Rulebooks contain authored instructions in combined_rules, definition,
   // meter labels, conditions, descriptions, and future beta-specific fields.
   // An allowlist-based recursive scrub prevents new fields leaking silently.
@@ -1811,6 +1827,7 @@ function applyNetworkPayloadPrivacy(event) {
     const after = sanitizeNetworkBodyByEndpoint(before, { url, role, status: next.status });
     if (after !== before) { next.body = after; changed = true; }
   }
+  if(isNativeMessageRecordRoute(url)&&Array.isArray(next.signals)&&next.signals.length){next.signals=[];changed=true;}
   if (isNativeMemoryApiUrl(url)) {
     // Legacy extracted signals might contain private payload fragments.
     if (Array.isArray(next.signals) && next.signals.length) { next.signals = []; changed = true; }

@@ -6,8 +6,8 @@
   const PAGE_ID = script?.dataset?.sciPageId || 'unknown';
   let historicalResearchEnabled=script?.dataset?.sciHistoricalResearch!=='off';
   const SOURCE = 'SPICYCHAT_INSPECTOR_BRIDGE';
-  const BRIDGE_VERSION = '0.1.31';
-  const BRIDGE_BUILD = 'sci-bridge-0.1.31-source-v1';
+  const BRIDGE_VERSION = '0.1.32';
+  const BRIDGE_BUILD = 'sci-bridge-0.1.32-source-v1';
   const MAX_BODY = 200000;
   const PREVIEW_BODY = 14000;
   let requestSeq = 0;

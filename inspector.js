@@ -1489,6 +1489,7 @@ function compactVersionProjection(e) {
     if (Number(e.status) === 429) out.errorCode = quotaErrorCode(e);
     if (/(?:^|\/)chat$/.test(label) && reqBody && typeof reqBody==='object') out.requestBody={ inference_model:reqBody.inference_model??null, inference_settings:reqBody.inference_settings||null, conversation_id:reqBody.conversation_id??null, character_id:reqBody.character_id??null, user_persona_id:SCI_LORE.identity(reqBody.user_persona_id), alt_message_id:reqBody.alt_message_id, continue_chat:reqBody.continue_chat };
     else if (/\/spicychat-prod\/ratings\/?$/i.test(label) && reqBody && typeof reqBody==='object') out.requestBody={ itemId:reqBody.itemId??null, rating:reqBody.rating??null, cascadeCreate:reqBody.cascadeCreate??null };
+    if (/(?:^|\/)chat$/.test(label) && /-request$/.test(e.subtype||'') && e.requestCombined!==true && out.requestBody) out.body=out.requestBody;
     if (/\/multi_search\/?$/i.test(label)) {
       if(reqBody?.searches)out.requestBody={searches:reqBody.searches.map(x=>({requestedCharacterIds:x.requestedCharacterIds??null}))};
       if(e.body?.results)out.body={results:e.body.results.map(x=>({found:x.found??null,hits:{count:x.hits?.count??(Array.isArray(x.hits)?x.hits.length:null)}}))};
@@ -5270,9 +5271,25 @@ function sanitizeSearchForExport(value,role){
   return out;
 }
 
+// Exact observed native message mutation route: never retain edited message text.
+function isNativeMessageRecordRoute(url){
+  try{const u=new URL(url);return u.origin==='https://prod.nd-api.com'&&/^\/messages\/(?:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|\[(?:UUID|ID)-[1-9]\d{0,8}\])\/?$/i.test(decodeURIComponent(u.pathname));}catch(_){return false;}
+}
+function privateMessageMutationMetadata(value){
+  if(typeof value==='string'){try{value=JSON.parse(value);}catch(_){value=null;}}
+  const out={};if(value&&typeof value==='object'&&!Array.isArray(value)){
+    for(const k of ['id','conversation_id','character_id','prev_id']){const v=value[k];if(v===null||SCIHistoricalModels.identity(v,true))out[k]=v;}
+    for(const k of ['createdAt','updatedAt'])if(Number.isSafeInteger(value[k])&&value[k]>=946684800000&&value[k]<=4102444800000)out[k]=value[k];
+    if(['bot','assistant','user','system'].includes(value.role))out.role=value.role;
+    if(typeof value.is_alternative==='boolean')out.is_alternative=value.is_alternative;
+    if(Object.prototype.hasOwnProperty.call(value,'content'))out.content={redacted:true,kind:'message-content'};
+  }
+  out._inspectorPrivacy={redacted:true,policy:'message-operation-metadata-only'};return out;
+}
 function sanitizeNetworkPayloadForExport(value,{url,role,status}){
   if(value==null)return value;
   const path=exportNetworkPath(url);
+  if(isNativeMessageRecordRoute(url))return privateMessageMutationMetadata(value);
   if(/\/multi_search\/?$/i.test(path))return sanitizeSearchForExport(value,role);
   if(isNativeMemoryApiExportUrl(url))return sanitizePrivateApiBodyForExport(value,'native-memory');
   if(isRulebookApiExportUrl(url))return sanitizePrivateApiBodyForExport(value,'rulebook');
@@ -5323,6 +5340,7 @@ function applyNetworkExportPrivacy(event){
     if(Array.isArray(safe.signals))safe.signals=[];
     safe.searchPrivacy={redacted:true,policy:'typesense-metadata-only'};
   }
+  if(isNativeMessageRecordRoute(url)&&Array.isArray(safe.signals))safe.signals=[];
   if(safe.requestBody!=null)safe.requestBody=sanitizeNetworkPayloadForExport(safe.requestBody,{url,role:'request',status:safe.status});
   if(safe.body!=null){const role=/(?:request|incomplete)$/.test(subtype)&&!/response$/.test(subtype)?'request':'response';safe.body=sanitizeNetworkPayloadForExport(safe.body,{url,role,status:safe.status});}
   return safe;
