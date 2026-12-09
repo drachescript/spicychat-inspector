@@ -36,6 +36,10 @@ jobs:
           for file in ./*.js; do node --check "$file"; done
       - name: Test diagnostic reporting
         run: node --test scripts/diagnostic-reporting.test.cjs
+      - name: Test release API transport and shell syntax
+        run: |
+          python3 scripts/test_github_read.py
+          bash -n scripts/publish_inspector.sh
       - name: Test release packaging
         run: python3 scripts/test_build_inspector.py
       - name: Build both browser packages
