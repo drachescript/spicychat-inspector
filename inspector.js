@@ -1026,6 +1026,7 @@ function buildCaptureHealthDiagnostics(events) {
   const pressure = events.filter(e => e.type === 'performance' && e.subtype === 'page-pressure');
   const lifecycle = events.filter(e => e.type === 'lifecycle');
   const domBatches = events.filter(e => e.type === 'dom' && e.subtype === 'mutation-batch');
+  const observerOptimization = SCI_REPORT.observerOptimization(domBatches);
   const resourceBufferFull = events.filter(e=>e.type==='performance'&&e.subtype==='resource-timing-buffer-full');
   const selfThrottle = events.filter(e=>e.type==='performance'&&e.subtype==='inspector-self-throttle');
   const throttleByPage=new Map(), lifecycleByPage=new Map();
@@ -1119,6 +1120,9 @@ function buildCaptureHealthDiagnostics(events) {
     resourceTimingProactiveClears: resourceMaintenance.length ? Math.max(...resourceMaintenance.map(e=>Number(e.proactiveClears)||0)) : 0,
     aggregatedTrackerErrors: trackerErrorSummaries.reduce((n,e)=>n+(Number(e.occurrences)||0),0),
     observerCallbacks: domBatches.reduce((n,e)=>n+(e.stats?.observerCallbacks || 0),0),
+    observerOptimization,
+    observerReplyTextChecksCoalesced: observerOptimization.replyTextChecksCoalesced,
+    observerFastSnapshotCacheHits: observerOptimization.fastSnapshotCacheHits,
     observerBudgetSkippedMutationRecords: domBatches.reduce((n,e)=>n+(e.stats?.budgetSkippedMutationRecords || 0),0),
     observerBudgetExceededCallbacks: domBatches.reduce((n,e)=>n+(e.stats?.budgetExceededCallbacks || 0),0),
     observerRecordLimitCallbacks: domBatches.reduce((n,e)=>n+(e.stats?.recordLimitCallbacks || 0),0),
@@ -1169,17 +1173,16 @@ function compareVersionStrings(a, b) {
 
 function buildVersionDiagnostics(events) {
   const qolByVersion = new Map();
-  const pageVersion = new Map();
-  const qEvents = events.filter(e => !!normalizedQolIdentity(e).version);
+  const versionContext=SCI_REPORT.qolVersionContext(events);
+  const qEvents = events.filter(e => SCI_REPORT.directQolVersion(e).state==='explicit');
   for (const e of qEvents.slice().sort((a,b)=>(a.ts||0)-(b.ts||0))) {
     const identity = normalizedQolIdentity(e);
-    const version = identity.version;
+    const version = SCI_REPORT.directQolVersion(e).version;
     if (!version) continue;
     const x = qolByVersion.get(version) || { version, events: 0, pageIds: new Set(), firstTs: e.ts || 0, lastTs: e.ts || 0, builds: new Set(), revisions: new Set() };
     x.events++; if (e.pageId) x.pageIds.add(e.pageId); if (identity.build) x.builds.add(identity.build); if (identity.revision) x.revisions.add(identity.revision);
     x.firstTs = Math.min(x.firstTs, e.ts || x.firstTs); x.lastTs = Math.max(x.lastTs, e.ts || x.lastTs);
     qolByVersion.set(version, x);
-    if (e.pageId) pageVersion.set(e.pageId, version);
   }
   const qolVersions = [...qolByVersion.values()].sort((a,b)=>compareVersionStrings(a.version,b.version) || a.firstTs-b.firstTs).map(x => ({ version: x.version, events: x.events, pages: x.pageIds.size, firstTs: x.firstTs, lastTs: x.lastTs, builds:[...x.builds], revisions:[...x.revisions] }));
 
@@ -1200,9 +1203,11 @@ function buildVersionDiagnostics(events) {
     return byVersion.get(key);
   };
   for (const e of events) {
-    const v = pageVersion.get(e.pageId) || null;
-    if (!v) continue;
-    const x = bucket(v);
+    if(!(e.type==='lifecycle'&&e.subtype==='page-start'||e.type==='dom'&&e.subtype==='mutation-batch'||e.type==='performance'&&['long-task','long-animation-frame'].includes(e.subtype)))continue;
+    const resolved=versionContext.resolve(e),x=bucket(resolved.version);
+    x.explicitVersionRows=(x.explicitVersionRows||0)+(resolved.basis==='explicit'?1:0);
+    x.documentContextRows=(x.documentContextRows||0)+(resolved.basis==='single-version-document-context'?1:0);
+    x.unknownVersionRows=(x.unknownVersionRows||0)+(resolved.version===null?1:0);
     if (e.type === 'lifecycle' && e.subtype === 'page-start') x.pageStarts++;
     if (e.type === 'dom' && e.subtype === 'mutation-batch') {
       const st = e.stats || {}; x.domBatches++; x.totalMutations += st.totalMutations || 0; x.qolRelated += st.qolRelated || 0; x.noOp += st.noOp || 0;
@@ -1218,13 +1223,13 @@ function buildVersionDiagnostics(events) {
   if (qolVersions.length > 1) {
     const newest = qolVersions[qolVersions.length - 1];
     const older = new Set(qolVersions.slice(0,-1).map(x=>x.version));
-    const oldAfter = qEvents.filter(e => older.has(normalizedQolIdentity(e).version || '') && (e.ts || 0) >= newest.firstTs);
+    const oldAfter = qEvents.filter(e => older.has(SCI_REPORT.directQolVersion(e).version || '') && (e.ts || 0) >= newest.firstTs);
     if (oldAfter.length) {
       const lastOldTs = Math.max(...oldAfter.map(e=>e.ts||0));
       overlap = { newestVersion: newest.version, firstNewestTs: newest.firstTs, lastOlderTs: lastOldTs, durationMs: Math.max(0,lastOldTs-newest.firstTs), olderVersions: [...older], olderTelemetryEventsAfterNewest: oldAfter.length };
     }
   }
-  return { qolVersions, inspectorVersions, performanceByQolVersion, mixedQolVersionOverlap: overlap };
+  return { qolVersions, inspectorVersions, performanceByQolVersion, mixedQolVersionOverlap: overlap, qolRuntimeVersionCoverage:versionContext.report };
 }
 
 function compactInteractionState(i) {
@@ -1248,6 +1253,7 @@ function decorateCompactProjection(e, out) {
   const interaction = compactInteractionState(e.interaction);
   const attribution = compactAttribution(e.attribution);
   const qi = normalizedQolIdentity(e);
+  const qv=SCI_REPORT.directQolVersion(e);if(qv.state!=='missing')out.qolVersionEvidence=qv;
   if(e.type==='qol'&&e.subtype==='storage')out.storageForwardingTabEvidence=SCI_REPORT.storageForwardingScope(e);
   if (interaction) out.interaction = interaction;
   if (attribution) out.attribution = attribution;
@@ -1410,7 +1416,7 @@ function compactVersionProjection(e) {
   if(e.type==='dom'&&['native-navigation-click','native-navigation-result'].includes(e.subtype))return nativeNavigationProjection(e);
   if (e.type==='performance' && ['layout-shift-capability','layout-shift-batch'].includes(e.subtype)) return {type:e.type,subtype:e.subtype,ts:e.ts,pageId:e.pageId,pageUrl:e.pageUrl||e.url,layoutEpoch:e.layoutEpoch,status:e.status,entries:e.entries,observedEntries:e.observedEntries,omittedEntries:e.omittedEntries,browserReportedDrops:e.browserReportedDrops};
   if(e.type==='research')return researchProjection(e);
-  if (e.type === 'qol') return decorateCompactProjection(e, {
+  if (e.type === 'qol') {const coordination=SCI_REPORT.coordinationSample(e),lifecycle=SCI_REPORT.lifecycleSample(e),yieldTiming=SCI_REPORT.yieldEvidence(e);return decorateCompactProjection(e, {
     type:e.type, subtype:e.subtype, ts:e.ts, featureCompatibility:SCI_DIAG.featureCompatibility(e), sourceTs:e.sourceTs, receivedAt:e.receivedAt, pageId:e.pageId, tabId:e.tabId, pageUrl:e.pageUrl||e.url,
     qolVersion:e.qolVersion, qolBuild:e.qolBuild, qolSessionId:e.qolSessionId, traceSessionId:e.traceSessionId, qolTraceGroup:e.qolTraceGroup, traceProtocol:e.traceProtocol,
     traceSeq:e.traceSeq, traceSequenceGapBefore:e.traceSequenceGapBefore, traceBatchIndex:e.traceBatchIndex, traceBatchSize:e.traceBatchSize, transport:e.transport,
@@ -1431,22 +1437,23 @@ function compactVersionProjection(e) {
       ...(e.feature==='lorebook-import'?compactLoreJobPayload(e):{}),
       ...(SCI_DIAG.compactFeature(e)||{}),
       ...(SCIGenerationResearch.counters(e)?{counters:{chat:SCIGenerationResearch.counters(e)}}:{}),
-      ...(SCI_REPORT.coordinationSample(e)?{startupCoordination:SCI_REPORT.coordinationSample(e)}:{}),
-      ...(SCI_REPORT.lifecycleSample(e)?{lifecycleEvidence:SCI_REPORT.lifecycleSample(e)}:{}),
+      ...(coordination?{startupCoordination:coordination}:{}),
+      ...(lifecycle?{lifecycleEvidence:lifecycle}:{}),
+      ...(yieldTiming?{explicitYieldEvidence:yieldTiming}:{}),
       ...(SCI_DIAG.compactLookupNetwork(e)||{}),
       ...(e.feature==='generation-quota'?{...(quotaGenerationMetadata(e.payload)||{}),...compactQuotaDiagnosticPayload(e)}:{}),
-      ...(e.feature==='quick-dislike'?{elapsedMs:e.payload.elapsedMs,backgroundSeq:e.payload.backgroundSeq,backgroundTs:e.payload.backgroundTs}:{}),
+      ...(e.feature==='quick-dislike'?{elapsedMs:e.payload.elapsedMs,backgroundSeq:e.payload.backgroundSeq,backgroundTs:e.payload.backgroundTs,source:e.payload.source==='background'?'background':undefined,tabId:Number.isSafeInteger(e.payload.tabId)&&e.payload.tabId>=0?e.payload.tabId:undefined}:{}),
       ...(e.feature==='research-export'?{...compactResearchRunPayload(e),operation:e.payload.operation}:{}),
       ...(/^(?:chat-export|chat-export-job|chat-export-manager)$/.test(e.feature||'') ? Object.fromEntries(['pages','expectedCount','rawUniqueCount','duplicateRawRows','missingRawIds','filteredCount','elapsedMs','requestMs','networkMs','retries','authRefreshes','checkpointMs','reusedMessages','newMessages','compressionMs','serializationMs'].filter(k=>typeof e.payload[k]==='number'&&Number.isFinite(e.payload[k])&&e.payload[k]>=0).map(k=>[k,e.payload[k]])) : {})
     } : undefined)
-  });
+  });}
   if (e.type === 'lifecycle' && e.subtype === 'page-start') return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, inspectorVersion:e.inspectorVersion, wasDiscarded:e.wasDiscarded===true, href:e.href, pageUrl:e.pageUrl || e.url });
   if (e.type === 'lifecycle' && e.subtype === 'route-change') return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.to || e.url, from:e.from, to:e.to };
   if (e.type === 'lifecycle' && e.subtype === 'visibility-change') return {type:e.type,subtype:e.subtype,ts:e.ts,pageId:e.pageId,tabId:e.tabId,visibilityState:e.visibilityState || e.interaction?.visibilityState,pageUrl:e.pageUrl||e.url};
   if (e.type === 'lifecycle' && /^(page-show|page-hide|page-freeze|page-resume)$/.test(e.subtype || '')) return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, persisted:e.persisted===true });
   if (e.type === 'performance' && e.subtype === 'page-pressure') return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.url, reason:e.reason, inspectorSelfSample:SCI_REPORT.selfSample(e.inspectorSelfSample), generationResearch:SCIGenerationResearch.project(e.generationResearch), pressureSampleMode:e.pressureSampleMode, pressureSamplerVersion:e.pressureSamplerVersion, pressureCacheDecision:e.pressureCacheDecision, cachedMeasurementAgeMs:e.cachedMeasurementAgeMs, relatedRequestId:e.relatedRequestId, generationResponseTs:e.generationResponseTs, backendDurationMs:e.backendDurationMs, actualDelayMs:e.actualDelayMs, coalescedGenerations:e.coalescedGenerations, spikeId:e.spikeId, domElements:e.domElements, mountedMessages:e.mountedMessages, mountedMessageKind:e.mountedMessageKind, jsHeapUsedBytes:e.jsHeapUsedBytes, jsHeapTotalBytes:e.jsHeapTotalBytes, resourceEntries:e.resourceEntries, resourceTimingCapacityHint:e.resourceTimingCapacityHint });
   if (e.type === 'performance' && e.subtype === 'resource-timing-buffer-full') return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.url, configuredSize:e.configuredSize, resourceEntries:e.resourceEntries, clearAttempted:e.clearAttempted, cleared:e.cleared, clearError:e.clearError, occurrence:e.occurrence, suppressedSinceLast:e.suppressedSinceLast };
-  if (e.type === 'dom' && e.subtype === 'mutation-batch') return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.url, stats:{ totalMutations:e.stats?.totalMutations||0, qolRelated:e.stats?.qolRelated||0, qolOwned:e.stats?.qolOwned||0, noOp:e.stats?.noOp||0, researchStatusMutations:e.stats?.researchStatusMutations||0, messageNodesAdded:e.stats?.messageNodesAdded||0, messageNodesRemoved:e.stats?.messageNodesRemoved||0, mountedMessages:e.stats?.mountedMessages, observerCallbacks:e.stats?.observerCallbacks, inspectorObserverMs:e.stats?.inspectorObserverMs, inspectorObserverWallMs:e.stats?.inspectorObserverWallMs, observerTimingContaminatedCallbacks:e.stats?.observerTimingContaminatedCallbacks||0, observerTimingContaminatedWallMs:e.stats?.observerTimingContaminatedWallMs, inspectorFlushMs:e.stats?.inspectorFlushMs, largeDomMode:e.stats?.largeDomMode===true, fastModeUsed:e.stats?.fastModeUsed===true, fastModeCallbacks:e.stats?.fastModeCallbacks||0, fastModeMutations:e.stats?.fastModeMutations||0, budgetSkippedMutationRecords:e.stats?.budgetSkippedMutationRecords, budgetExceededCallbacks:e.stats?.budgetExceededCallbacks||0, recordLimitCallbacks:e.stats?.recordLimitCallbacks||0, fastModeReasons:(e.stats?.fastModeReasons||[]).slice(0,6), maxObserverCallbackMs:e.stats?.maxObserverCallbackMs||0, observerCallbacksOver16ms:e.stats?.observerCallbacksOver16ms||0, observerCallbacksOver50ms:e.stats?.observerCallbacksOver50ms||0, topPatterns:(e.stats?.topPatterns||[]).slice(0,8) } });
+  if (e.type === 'dom' && e.subtype === 'mutation-batch') return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.url, stats:{ totalMutations:e.stats?.totalMutations||0, qolRelated:e.stats?.qolRelated||0, qolOwned:e.stats?.qolOwned||0, noOp:e.stats?.noOp||0, researchStatusMutations:e.stats?.researchStatusMutations||0, messageNodesAdded:e.stats?.messageNodesAdded||0, messageNodesRemoved:e.stats?.messageNodesRemoved||0, mountedMessages:e.stats?.mountedMessages, observerCallbacks:e.stats?.observerCallbacks, replyTextChecksCoalesced:e.stats?.replyTextChecksCoalesced, fastSnapshotCacheHits:e.stats?.fastSnapshotCacheHits, inspectorObserverMs:e.stats?.inspectorObserverMs, inspectorObserverWallMs:e.stats?.inspectorObserverWallMs, observerTimingContaminatedCallbacks:e.stats?.observerTimingContaminatedCallbacks||0, observerTimingContaminatedWallMs:e.stats?.observerTimingContaminatedWallMs, inspectorFlushMs:e.stats?.inspectorFlushMs, largeDomMode:e.stats?.largeDomMode===true, fastModeUsed:e.stats?.fastModeUsed===true, fastModeCallbacks:e.stats?.fastModeCallbacks||0, fastModeMutations:e.stats?.fastModeMutations||0, budgetSkippedMutationRecords:e.stats?.budgetSkippedMutationRecords, budgetExceededCallbacks:e.stats?.budgetExceededCallbacks||0, recordLimitCallbacks:e.stats?.recordLimitCallbacks||0, fastModeReasons:(e.stats?.fastModeReasons||[]).slice(0,6), maxObserverCallbackMs:e.stats?.maxObserverCallbackMs||0, observerCallbacksOver16ms:e.stats?.observerCallbacksOver16ms||0, observerCallbacksOver50ms:e.stats?.observerCallbacksOver50ms||0, topPatterns:(e.stats?.topPatterns||[]).slice(0,8) } });
   if (e.type === 'performance' && (e.subtype === 'long-task' || e.subtype === 'long-animation-frame')) return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, entryStartTs:e.entryStartTs, entryEndTs:e.entryEndTs, startTimeMs:e.startTimeMs, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, durationMs:e.durationMs||0, blockingDurationMs:e.blockingDurationMs, researchExport:e.researchExport||null, scripts:e.subtype==='long-animation-frame'?(e.scripts||[]).slice(0,8):undefined, inputCorrelation:e.inputCorrelation||null, qolOperationOverlapAtCapture:e.subtype==='long-task'?hasCaptureTimeQolOverlap(e):undefined, attribution:e.attribution||null, pageUrl:e.pageUrl || e.url, url:e.url || e.pageUrl });
   if (e.type === 'performance' && (e.subtype === 'generation-response-dom-signal' || e.subtype === 'generation-reply-text-observed' || e.subtype === 'generation-first-message-dom' || e.subtype === 'auto-lag-spike' || e.subtype === 'generation-followup-skipped-late')) return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageUrl:e.pageUrl || e.url, relatedRequestId:e.relatedRequestId, generationResponseTs:e.generationResponseTs, latencyMs:e.latencyMs, signalKind:e.signalKind, signalConfidence:e.signalConfidence, renderSignalVersion:e.renderSignalVersion,
     phase:e.phase, textChars:e.textChars, hasLayoutBox:e.hasLayoutBox, exactReplyIdMatched:e.exactReplyIdMatched, observation:e.observation, paintConfirmed:e.paintConfirmed, mountedMessagesAtResponse:e.mountedMessagesAtResponse, mountedMessages:e.mountedMessages, mountedDelta:e.mountedDelta, mountedMessageKind:e.mountedMessageKind, generationContentAdded:e.generationContentAdded===true, matchedReplyId:e.matchedReplyId===true, priorMessageReinserted:e.priorMessageReinserted===true, spikeId:e.spikeId, rollingWindowMs:e.rollingWindowMs, rollingLongTaskMs:e.rollingLongTaskMs, longTaskCount:e.longTaskCount, worstLongTaskMs:e.worstLongTaskMs, reason:e.reason, intendedDelayMs:e.intendedDelayMs, actualDelayMs:e.actualDelayMs, latenessMs:e.latenessMs, coalescedCount:e.coalescedCount });
@@ -1503,6 +1510,34 @@ function compactVersionProjection(e) {
   return null;
 }
 
+// A bounded index reader on browsers implementing IDBIndex.getAllRecords.
+// Equal timestamp keys are drained in primary-key order before advancing the
+// range. The cursor fallback preserves the old ordering and transaction scope.
+function scanExportRows(source, indexed, consume, fail, batchSize=128) {
+  const batched = indexed && typeof source.getAllRecords === 'function' && typeof IDBKeyRange !== 'undefined' && typeof indexedDB?.cmp === 'function';
+  const handle = (req, next) => { req.onerror=()=>fail(req.error||new Error('Inspector export read failed.')); req.onsuccess=()=>{try{next(req.result);}catch(e){fail(e);}}; };
+  const cursor = (range, after, done) => {
+    const req=source.openCursor(range);
+    handle(req,c=>{if(!c){done();return;}if(after===null||indexedDB.cmp(c.primaryKey,after)>0)consume(c.value||{});c.continue();});
+  };
+  if(!batched){cursor(undefined,null,()=>{});return 'cursor';}
+  const page = (range, initial=false) => {
+    let req;
+    try {req=source.getAllRecords({query:range,count:batchSize});}
+    catch(e){if(initial){cursor(undefined,null,()=>{});return false;}throw e;}
+    handle(req,rows=>{
+      if(!Array.isArray(rows)||rows.length>batchSize)throw Error('Invalid export batch.');
+      for(const row of rows)consume(row.value||{});
+      if(rows.length<batchSize)return;
+      const last=rows[rows.length-1];
+      // The index can contain arbitrarily many equal timestamp keys. Drain the
+      // remainder, without dropping records or counting the previous batch twice.
+      cursor(IDBKeyRange.only(last.key),last.primaryKey,()=>page(IDBKeyRange.lowerBound(last.key,true)));
+    });return true;
+  };
+  return page(undefined,true)?'index-record-batches':'cursor';
+}
+
 // Count, project and serialize the exact same retained records from one IDB
 // cursor transaction. New writes/pruning cannot cause mismatched export scopes.
 async function readExportSnapshot(db, button, pseudonymize) {
@@ -1510,21 +1545,18 @@ async function readExportSnapshot(db, button, pseudonymize) {
   const runtimeEvidence=SCIRuntimeVersion.collector();
   let chunk=[],chunkChars=0;
   const flushChunk=()=>{if(chunk.length){eventParts.push(chunk.join(''));chunk=[];chunkChars=0;}};
-  let firstTs=null,lastTs=null,scanned=0,projectionMs=0,sanitizeSerializeMs=0,retentionAccounting=null;
+  let firstTs=null,lastTs=null,scanned=0,projectionMs=0,sanitizeSerializeMs=0,retentionAccounting=null,readMethod='cursor';
   const started=performance.now();
   await new Promise((resolve,reject)=>{
     const tracked=db.objectStoreNames?.contains(RETENTION_STORE)===true;
     const tx=db.transaction(tracked?[STORE,RETENTION_STORE]:STORE,'readonly');
     if(tracked){const accounting=tx.objectStore(RETENTION_STORE).get('current');accounting.onsuccess=()=>{retentionAccounting=SCI_REPORT.retentionAccounting(accounting.result);};}
     const store=tx.objectStore(STORE);
-    const source=store.indexNames.contains('ts')?store.index('ts'):store;
-    const req=source.openCursor();
+    const indexed=store.indexNames.contains('ts');
+    const source=indexed?store.index('ts'):store;
     let cursorError=null;
-    req.onsuccess=()=>{
-      try {
-        const cursor=req.result;
-        if(!cursor)return;
-        const e=cursor.value||{};
+    const fail=error=>{cursorError=error;try{tx.abort();}catch(_){reject(error);}};
+    readMethod=scanExportRows(source,indexed,e=>{
         runtimeEvidence.add(e);
         if(Number.isFinite(e.ts)){firstTs=firstTs==null?e.ts:Math.min(firstTs,e.ts);lastTs=lastTs==null?e.ts:Math.max(lastTs,e.ts);}
         const t=performance.now();const p=compactVersionProjection(e);if(p)projected.push(p);
@@ -1534,21 +1566,18 @@ async function readExportSnapshot(db, button, pseudonymize) {
         if(chunk.length>=512||chunkChars>=1048576)flushChunk();
         scanned++;
         if(button&&scanned%500===0)button.textContent=`Reading ${scanned.toLocaleString()} events…`;
-        cursor.continue();
-      } catch(error) {cursorError=error;try{tx.abort();}catch(_){reject(error);}}
-    };
-    req.onerror=()=>reject(req.error||new Error('Inspector export cursor failed.'));
+    },fail);
     tx.oncomplete=()=>cursorError?reject(cursorError):resolve();
     tx.onerror=()=>reject(cursorError||tx.error||new Error('Inspector export transaction failed.'));
     tx.onabort=()=>reject(cursorError||tx.error||new Error('Inspector export transaction aborted.'));
   });
   flushChunk();
-  return {projected,eventParts,firstTs,lastTs,scanned,retentionAccounting,runtimeEvidence:runtimeEvidence.finish(chrome.runtime.getManifest().version),timing:{cursorWallMs:performance.now()-started,projectionMs,sanitizeSerializeMs}};
+  return {projected,eventParts,firstTs,lastTs,scanned,retentionAccounting,runtimeEvidence:runtimeEvidence.finish(chrome.runtime.getManifest().version),timing:{readMethod,cursorWallMs:performance.now()-started,projectionMs,sanitizeSerializeMs}};
 }
 
 function summarizeExportSnapshot({projected,firstTs,lastTs,scanned:total,retentionLimit=null,retentionAccounting=null}) {
   const summary = buildSummary(projected, {firstTs,lastTs,retainedEvents:total,retentionLimit,retentionAccounting,scope:"full-retained-projection"});
-  return { eventCount: total, firstTs, lastTs, durationMs: firstTs != null && lastTs != null ? Math.max(0,lastTs-firstTs) : 0, ...buildVersionDiagnostics(projected), quickDislike: summary.quickDislike, recommendationFeedback: summary.recommendationFeedback, nativeCharacterRating:summary.nativeCharacterRating, feedbackTransactionTimeline:summary.feedbackTransactionTimeline, apiEndpointInventory:summary.apiEndpointInventory, nativeMemoryProbe:summary.nativeMemoryProbe, messageBookmarkDiagnostics:summary.messageBookmarkDiagnostics, pageStartupSessions:summary.pageStartupSessions, pageStartupCost:summary.pageStartupCost, pageSessionComparison:summary.pageSessionComparison, lorebookOperations:summary.lorebookOperations, nativeLorebookResearch:summary.nativeLorebookResearch, generationResearch:summary.generationResearch, historicalModelResearch:summary.historicalModelResearch, lorebookImportResearch:summary.lorebookImportResearch, generationQuotaResearch:summary.generationQuotaResearch, chatExportResearch:summary.chatExportResearch, favoritesCoverage:summary.favoritesCoverage, inspectorWorkerActivity:summary.inspectorWorkerActivity, qolTraceAvailability:summary.qolTraceAvailability,     rateLimits:summary.rateLimits, researchExport:summary.researchExport, captureConfidence:summary.captureConfidence, performanceByContext:summary.performanceByContext, domRepetition:summary.domRepetition, messageRemountPressure:summary.messageRemountPressure, diagnosticConsistencyWarnings: summary.diagnosticConsistencyWarnings, listingRefill: summary.listingRefill, captureHealth: summary.captureHealth, scrollAndInput: summary.scrollAndInput, layoutShiftDiagnostics:summary.layoutShiftDiagnostics, longTaskAttribution: summary.longTaskAttribution, generationRender: summary.generationRender, recentPerformance: summary.recentPerformance, pageHotspots: summary.pageHotspots, pagePressureGrowth: summary.pagePressureGrowth, autoLagSpikes: summary.autoLagSpikes.count, summary };
+  return { eventCount: total, firstTs, lastTs, durationMs: firstTs != null && lastTs != null ? Math.max(0,lastTs-firstTs) : 0, ...summary.versionDiagnostics, quickDislike: summary.quickDislike, recommendationFeedback: summary.recommendationFeedback, nativeCharacterRating:summary.nativeCharacterRating, feedbackTransactionTimeline:summary.feedbackTransactionTimeline, apiEndpointInventory:summary.apiEndpointInventory, nativeMemoryProbe:summary.nativeMemoryProbe, messageBookmarkDiagnostics:summary.messageBookmarkDiagnostics, pageStartupSessions:summary.pageStartupSessions, pageStartupCost:summary.pageStartupCost, pageSessionComparison:summary.pageSessionComparison, lorebookOperations:summary.lorebookOperations, nativeLorebookResearch:summary.nativeLorebookResearch, generationResearch:summary.generationResearch, historicalModelResearch:summary.historicalModelResearch, lorebookImportResearch:summary.lorebookImportResearch, generationQuotaResearch:summary.generationQuotaResearch, chatExportResearch:summary.chatExportResearch, favoritesCoverage:summary.favoritesCoverage, inspectorWorkerActivity:summary.inspectorWorkerActivity, qolTraceAvailability:summary.qolTraceAvailability,     rateLimits:summary.rateLimits, researchExport:summary.researchExport, captureConfidence:summary.captureConfidence, performanceByContext:summary.performanceByContext, domRepetition:summary.domRepetition, messageRemountPressure:summary.messageRemountPressure, diagnosticConsistencyWarnings: summary.diagnosticConsistencyWarnings, listingRefill: summary.listingRefill, captureHealth: summary.captureHealth, scrollAndInput: summary.scrollAndInput, layoutShiftDiagnostics:summary.layoutShiftDiagnostics, longTaskAttribution: summary.longTaskAttribution, generationRender: summary.generationRender, recentPerformance: summary.recentPerformance, pageHotspots: summary.pageHotspots, pagePressureGrowth: summary.pagePressureGrowth, autoLagSpikes: summary.autoLagSpikes.count, summary };
 }
 
 
@@ -1853,7 +1882,7 @@ function buildQuickDislikeCompatibilityDiagnostics(events, recommendationFeedbac
     fullyConfirmedWorkers:recommendationFeedback.workerFailures===0&&recommendationFeedback.workerNoResponse===0?recommendationFeedback.workerPages:0,
     rating2xx:recommendationFeedback.workerSuccesses,
     currentRecommendationWorkerPages:recommendationFeedback.workerPages,
-    note:'Compatibility alias only. Use recommendationFeedback for shared Less Like / Dislike worker diagnostics.'
+    note:'Compatibility alias only; fullyConfirmedWorkers describes shared recommendation HTTP worker coverage, not confirmed Dislike operations. Use qolDislikeEvidence for explicit outcomes.'
   };
 }
 
@@ -2145,7 +2174,7 @@ function intervalUnionMs(intervals) {
 }
 function qolOutcomeIsError(value) {
   const outcome=normalizedQolOutcome(value);
-  return !!(outcome && /^(?:fail(?:ed|ure)?|error|exception|timeout|timed-out|abort(?:ed)?|cancel(?:led|ed)?|rejected)$/i.test(outcome));
+  return SCI_REPORT.outcomeClass(outcome)==='error';
 }
 
 // Read-only v2 trace attribution. Only stable, bounded diagnostic labels are
@@ -2196,10 +2225,10 @@ function buildQolTraceDiagnostics(events) {
     sequenceCoverage:{unobservedPositions:0,streams:0,knownCoalesced:0,sourceAggregationReports:0},
     sourceAggregates:{reports:0,reportedItems:0,operationItems:0,networkItems:0,otherItems:0,wallMsReported:0,top:[]},
     traceVolume:{topFamilies:[],rawQolEvents:0,deduplicatedQolEvents:0,repetitiveFamilies:0},
-    operations:{count:0,totalMs:0,slow50:0,slow200:0,slow1000:0,top:[],
+    operations:{count:0,outcomes:{completed:0,cancelled:0,error:0,skipped:0,unknown:0},totalMs:0,slow50:0,slow200:0,slow1000:0,top:[],
       attribution:{directTriggers:0,inheritedTriggers:0,missingTriggers:0,explicitReasons:0,missingReasons:0,topReasons:[],slowExamples:[]}},
     scheduler:{events:0,deferred:0,coalesced:0,skipped:0,ran:0,queueDelaySamples:0,avgQueueDelayMs:0,p95QueueDelayMs:0},
-    storage:{events:0,reads:0,writes:0,totalMs:0,top:[]}, network:{events:0,completed:0,errors:0,totalMs:0,top:[]},
+    storage:{events:0,reads:0,writes:0,totalMs:0,top:[]}, network:{events:0,completed:0,errors:0,cancelled:0,totalMs:0,top:[]},
     workers:{events:0,starts:0,ready:0,jobs:0,heartbeats:0,throttled:0,restarts:0,closed:0,top:[]},
     settingsChanges:0,userActions:0,performanceActions:0,errorEvents:0,backgroundEvents:0,
     longTaskCorrelation:{supported:false,longTasksChecked:0,longTasksOverlappingQol:0,totalOverlapMs:0,topFeatures:[]},
@@ -2362,11 +2391,12 @@ function buildQolTraceDiagnostics(events) {
     const key = JSON.stringify([label,trigger,op.reason,source]);
     const row = causeGroups.get(key) || {feature:op.feature,operation:op.operation,
       trigger:trigger||'not provided',reason:op.reason||'not provided',
-      triggerSource:source,runs:0,totalMs:0,maxMs:0,slow50:0,errors:0};
+      triggerSource:source,runs:0,totalMs:0,maxMs:0,slow50:0,errors:0,cancelled:0};
     row.runs++; row.totalMs+=op.durationMs;
     row.maxMs=Math.max(row.maxMs,op.durationMs);
     if (op.durationMs>=50) row.slow50++;
     if (qolOutcomeIsError(op.outcome)) row.errors++;
+    if (SCI_REPORT.outcomeClass(op.outcome)==='cancelled') row.cancelled++;
     causeGroups.set(key,row);
   }
   const roundMs = value => Math.round(value*10)/10;
@@ -2389,9 +2419,10 @@ function buildQolTraceDiagnostics(events) {
   for (const op of spans) {
     if (!Number.isFinite(op.durationMs)) continue;
     const label = `${op.feature || 'unknown'} · ${op.operation || 'operation'}`;
-    const x = opGroups.get(label) || {label,feature:op.feature||'unknown',operation:op.operation||'operation',runs:0,totalMs:0,maxMs:0,durations:[],errors:0,scanned:0,changed:0};
+    const x = opGroups.get(label) || {label,feature:op.feature||'unknown',operation:op.operation||'operation',runs:0,totalMs:0,maxMs:0,durations:[],errors:0,cancelled:0,scanned:0,changed:0};
     x.runs++; x.totalMs += op.durationMs; x.maxMs = Math.max(x.maxMs, op.durationMs); x.durations.push(op.durationMs);
     if (qolOutcomeIsError(op.outcome)) x.errors++;
+    if (SCI_REPORT.outcomeClass(op.outcome)==='cancelled') x.cancelled++;
     const c=op.counts||{}; x.scanned += Number(c.scanned||0); x.changed += Number(c.changed||0);
     opGroups.set(label,x);
   }
@@ -2399,8 +2430,9 @@ function buildQolTraceDiagnostics(events) {
     label:x.label,feature:x.feature,operation:x.operation,runs:x.runs,totalMs:Math.round(x.totalMs*10)/10,
     avgMs:x.runs?Math.round(x.totalMs/x.runs*10)/10:0,medianMs:Math.round(median(x.durations)*10)/10,
     p95Ms:Math.round(percentile(x.durations,0.95)*10)/10,maxMs:Math.round(x.maxMs*10)/10,
-    errors:x.errors,scanned:x.scanned,changed:x.changed
+    errors:x.errors,cancelled:x.cancelled,scanned:x.scanned,changed:x.changed
   })).sort((a,b)=>b.totalMs-a.totalMs || b.maxMs-a.maxMs).slice(0,20);
+  const operationOutcomes={completed:0,cancelled:0,error:0,skipped:0,unknown:0};for(const op of spans)operationOutcomes[SCI_REPORT.outcomeClass(op.outcome)]++;
   const operationTotalMs=spans.reduce((n,x)=>n+(Number.isFinite(x.durationMs)?x.durationMs:0),0);
   const elapsedByStream = new Map();
   let reportedActiveMs = 0, reportedSyncMs = 0, reportedQueueMs = 0;
@@ -2453,10 +2485,10 @@ function buildQolTraceDiagnostics(events) {
 
   const networkEvents=q.filter(e=>e.category==='network'||/^network[-_:]/i.test(e.subtype||''));
   const networkEnds=networkEvents.filter(e=>/end|response|complete|completed|failed/i.test(e.subtype||''));
-  const networkGroups=new Map();let networkErrors=0,networkTotalMs=0;
+  const networkGroups=new Map();let networkErrors=0,networkCancelled=0,networkTotalMs=0;
   for(const e of networkEnds){
     const endpoint=e.requestedUrl||e.payload?.endpoint||e.payload?.requestedUrl||'(unknown)';const feature=e.feature||'unknown';const ms=Number(e.durationMs??e.payload?.durationMs)||0;networkTotalMs+=ms;
-    const status=Number((e.status ?? e.payload?.status) || 0);const bad=(status>=400)||qolOutcomeIsError(e.outcome ?? e.payload?.outcome ?? e.payload?.result)||e.payload?.ok===false;if(bad)networkErrors++;
+    const status=Number((e.status ?? e.payload?.status) || 0);const cancelled=SCI_REPORT.outcomeClass(normalizedQolOutcome(e.outcome??e.payload?.outcome??e.payload?.result))==='cancelled';const bad=(status>=400)||qolOutcomeIsError(e.outcome ?? e.payload?.outcome ?? e.payload?.result)||(!cancelled&&e.payload?.ok===false);if(bad)networkErrors++;if(cancelled)networkCancelled++;
     const key=`${feature}|${endpoint}`;const x=networkGroups.get(key)||{feature,endpoint,count:0,errors:0,totalMs:0,maxMs:0};x.count++;x.errors+=bad?1:0;x.totalMs+=ms;x.maxMs=Math.max(x.maxMs,ms);networkGroups.set(key,x);
   }
   const networkTop=[...networkGroups.values()].map(x=>({...x,totalMs:Math.round(x.totalMs*10)/10,avgMs:x.count?Math.round(x.totalMs/x.count*10)/10:0,maxMs:Math.round(x.maxMs*10)/10})).sort((a,b)=>b.totalMs-a.totalMs||b.count-a.count).slice(0,12);
@@ -2522,13 +2554,13 @@ function buildQolTraceDiagnostics(events) {
     events:q.length,rawEvents:qRaw.length,deduplicatedEvents:Math.max(0,qRaw.length-q.length),explicitTraceEvents,protocols:[...protocolCounts.entries()].map(([protocol,count])=>({protocol,count})).sort((a,b)=>b.count-a.count),
     sequenceGaps,sequenceGapEvents,sequenceStreams:sequence.streams,sequenceGapDetails:sequence.details,sequenceCoverage,sourceAggregates,traceVolume,traceLevel,
     traceBatches:{events:traceBatchEvents,maxBatchSize},
-    operations:{count:spans.length,totalMs:Math.round(operationTotalMs*10)/10,timingSummary,slow50:spans.filter(x=>(x.durationMs||0)>=50).length,slow200:spans.filter(x=>(x.durationMs||0)>=200).length,slow1000:spans.filter(x=>(x.durationMs||0)>=1000).length,top:topOps,attribution},
+    operations:{count:spans.length,outcomes:operationOutcomes,totalMs:Math.round(operationTotalMs*10)/10,timingSummary,slow50:spans.filter(x=>(x.durationMs||0)>=50).length,slow200:spans.filter(x=>(x.durationMs||0)>=200).length,slow1000:spans.filter(x=>(x.durationMs||0)>=1000).length,top:topOps,attribution},
     scheduler,
     optionsDiagnostics:buildQolOptionsDiagnostics(q),
     featureDiagnostics:SCI_DIAG.featureEvidence(q),
     ratingLookup:SCI_DIAG.lookupEvidence(q),
     storage:{events:storageEvents.length,reads:storageReads,writes:storageWrites,totalMs:Math.round(storageTotalMs*10)/10,top:storageTop},
-    network:{events:networkEvents.length,completed:networkEnds.length,errors:networkErrors,totalMs:Math.round(networkTotalMs*10)/10,top:networkTop},
+    network:{events:networkEvents.length,completed:networkEnds.length,errors:networkErrors,cancelled:networkCancelled,totalMs:Math.round(networkTotalMs*10)/10,top:networkTop},
     workers,
     settingsChanges:q.filter(e=>e.category==='settings'||/setting-change|settings-change/i.test(e.subtype||'')).length,
     userActions:q.filter(e=>e.category==='user-action'||/user-action/i.test(e.subtype||'')).length,
@@ -4205,8 +4237,8 @@ function buildSummary(events, captureBounds = null) {
     else if (a.source === 'other-extension') attributionCounts.otherExtension++;
     else if (a.source === 'unknown-mixed') attributionCounts.unknownMixed++;
   }
-  const qolEvents = events.filter(e => e.type === 'qol' || !!normalizedQolIdentity(e).version);
-  const latestQol = qolEvents.slice().sort((a,b)=>eventTs(b)-eventTs(a)).find(e => { const q=normalizedQolIdentity(e); return q.version || q.build || /handshake|presence|ready|init/.test(e.subtype || ''); }) || null;
+  let latestQol=null,qolEventCount=0;
+  for(const e of events){const q=normalizedQolIdentity(e);if(e.type!=='qol'&&!q.version)continue;qolEventCount++;if((q.version||q.build||/handshake|presence|ready|init/.test(e.subtype||''))&&(!latestQol||eventTs(e)>eventTs(latestQol)))latestQol=e;}
   const latestQolIdentity = normalizedQolIdentity(latestQol);
   const versionDiagnostics = buildVersionDiagnostics(events);
   const captureHealth = buildCaptureHealthDiagnostics(events);
@@ -4348,10 +4380,14 @@ function buildSummary(events, captureBounds = null) {
     cumulativeWorkload: SCI_REPORT.workload(events),
     startupAndDialogEvidence: SCI_REPORT.startupAndDialogEvidence(events),
     multiTabEvidence: SCI_REPORT.multiTabEvidence(events),
+    qolListingPerformance: SCI_REPORT.listingPerformance(events),
+    qolDislikeEvidence: SCI_REPORT.dislikeEvidence(events),
+    severeListingEvidence: SCI_REPORT.severeListingEvidence(events),
+    adaptivePhaseCoverage: SCI_REPORT.lifecyclePhaseCoverage(events),
     diagnosticProtocolCompatibility: SCI_DIAG.compatibilityReport(events),
     attributionCounts,
     qolTelemetry: {
-      count: qolEvents.length,
+      count: qolEventCount,
       version: (versionDiagnostics.qolVersions || []).length === 1 ? (versionDiagnostics.qolVersions[0]?.version || latestQolIdentity.version || null) : null,
       versions: (versionDiagnostics.qolVersions || []).map(x => x.version),
       mixedVersions: (versionDiagnostics.qolVersions || []).length > 1,
@@ -4520,7 +4556,7 @@ function renderOverview() {
     const x=s.nativeCharacterRating;
     extra.push(`<div><strong>Native characterRating:</strong> ${x.confirmedByBrowserObserver} browser-observed event response(s) · ${x.successes} HTTP 2xx · ${x.failures} error(s) · ${x.uniqueBotIds} bot ID(s). ${!x.confirmedByBrowserObserver && x.resourceTimingObservations ? `Resource Timing saw ${x.resourceTimingObservations} request(s), but their HTTP outcomes were not captured.` : ''} <em>This is separate from the Recombee negative rating; it is not evidence of QoL's saved-history state.</em></div>`);
   }
-  if(s.feedbackTransactionTimeline?.qolDislikeFailures?.reportedFailures){const f=s.feedbackTransactionTimeline.qolDislikeFailures;extra.push(`<div><strong>QoL Dislike failures:</strong> ${f.reportedFailures} reported · ${f.controlDiscoveryFailures} rating control not found · ${f.uniqueWorkerCandidates} unique temporal worker candidate(s), ${f.ambiguousWorkerCandidates} ambiguous · ${f.matchedWithoutObservedPost} candidate(s) without observed rating POST. <em>${esc(f.note)}</em></div>`);}
+  if(s.feedbackTransactionTimeline?.qolDislikeFailures?.reportedFailures){const f=s.feedbackTransactionTimeline.qolDislikeFailures;extra.push(`<div><strong>Legacy QoL Dislike failure markers:</strong> ${f.reportedFailures} reported (includes unconfirmed results; not actual failure count) · ${f.controlDiscoveryFailures} rating control not found · ${f.uniqueWorkerCandidates} unique temporal worker candidate(s), ${f.ambiguousWorkerCandidates} ambiguous · ${f.matchedWithoutObservedPost} candidate(s) without observed rating POST. <em>${esc(f.note)}</em></div>`);}
   if (s.feedbackTransactionTimeline?.ratingPosts || s.feedbackTransactionTimeline?.nativeEvents || s.feedbackTransactionTimeline?.preflights) {
     const f=s.feedbackTransactionTimeline;
     extra.push(`<div><strong>Feedback HTTP timeline:</strong> ${f.ratingHttp2xx}/${f.ratingPosts} Recombee POST(s) HTTP 2xx · ${f.ratingFailures} failed/aborted rating POST(s) · ${f.preflight401} CORS preflight 401(s) · ${f.nativeHttp2xx}/${f.nativeEvents} native characterRating event(s) HTTP 2xx · ${f.pairedNativeEvents} native event(s) with nearby successful same-bot rating · ${f.ratingFailThenSuccessBots} bot(s) with a failed-then-successful rating (${f.crossWorkerRetryBots} observed across worker tabs). ${f.repeatedNativeEventBots} bot(s) had repeated native event requests. ${f.repeatedSameValuePosts??0} consecutive same-value successful repeats (${f.crossTabSameValuePosts??0} across tabs); ${f.changedValuePosts??0} rating changes; ${f.unknownValueSuccesses??0} successful requests without a captured rating value. <em>Pairing is temporal; API acceptance does not verify the visible Dislike, and no saved feedback history is inferred.</em></div>`);
@@ -4566,7 +4602,8 @@ function renderOverview() {
     const ms=v=>v==null?'unknown':Number(v).toFixed(1),mb=v=>v==null?'unknown':(v/1048576).toFixed(1)+' MiB';
     extra.push(`<div><strong>Multi-tab workload:</strong> ${Object.entries(m.byState).map(([k,v])=>`${esc(k)}: ${v.longTaskRows} Long Tasks / ${ms(v.longTaskMs)}ms; ${v.frameRows} long animation frames; ${v.qolDeferralEvidenceRows} QoL metric rows with positive deferral counters`).join(' · ')}. <em>Visibility/focus at observation; not CPU or process attribution.</em></div>`);
     if(m.backgroundActivity.flaggedDocuments)extra.push(`<div><strong>Background activity candidates:</strong> ${m.backgroundActivity.flaggedDocuments} document(s) with ≥3 hidden-at-observation Long Tasks and ≥250ms in a fixed UTC minute. ${m.backgroundActivity.top.slice(0,5).map(x=>`document #${x.documentOrdinal}: ${x.peakMinute.rows} tasks / ${ms(x.peakMinute.ms)}ms in peak minute`).join(' · ')}. Not evidence of unnecessary work.</div>`);
-    if(l.metricRows||l.handshakeRows||l.pageFreezeRows||l.pageResumeRows||Object.values(l.linkStatusRows).some(Boolean))extra.push(`<div><strong>QoL lifecycle evidence:</strong> ${l.activeHandshakeRows}/${l.handshakeRows} explicit present/active handshake(s); ${l.metricRows} scheduler counter sample(s); ${l.pageFreezeRows} browser freeze / ${l.pageResumeRows} resume markers. ${l.documentCoverage.withPositiveDeferralSamples} document(s) with sampled positive deferral counters, ${l.documentCoverage.withPositiveDeferralsAndTraceReceived} also have retained trace receipts (not necessarily simultaneous). Link observations: ${Object.entries(l.linkStatusRows).map(([k,v])=>`${esc(k)} ${v}`).join(' · ')}. ${Object.entries(l.fields).filter(([,v])=>v.samples).map(([k,v])=>`${esc(k)} max ${v.maximumReported} (${v.samples} samples)`).join(' · ')}. <em>Missing telemetry or an intentional wait is not failure; adaptive lifecycle producer states not yet verified.</em></div>`);
+    if(l.metricRows||l.handshakeRows||l.pageFreezeRows||l.pageResumeRows||Object.values(l.linkStatusRows).some(Boolean))extra.push(`<div><strong>QoL lifecycle evidence:</strong> ${l.activeHandshakeRows}/${l.handshakeRows} explicit present/active handshake(s); ${l.metricRows} scheduler counter sample(s); ${l.pageFreezeRows} browser freeze / ${l.pageResumeRows} resume markers. ${l.documentCoverage.withPositiveDeferralSamples} document(s) with sampled positive deferral counters, ${l.documentCoverage.withPositiveDeferralsAndTraceReceived} also have retained trace receipts (not necessarily simultaneous). Link observations: ${Object.entries(l.linkStatusRows).map(([k,v])=>`${esc(k)} ${v}`).join(' · ')}. ${Object.entries(l.fields).filter(([,v])=>v.samples).map(([k,v])=>`${esc(k)} max ${v.maximumReported} (${v.samples} samples)`).join(' · ')}. <em>Missing telemetry or intentional waiting is not failure. Adaptive lifecycle field samples are not proof of feature suspension or memory savings.</em></div>`);
+    if(l.adaptivePhaseCodes?.samples)extra.push(`<div><strong>QoL adaptive lifecycle:</strong> ${esc(l.adaptiveLifecycleState)} · phase code samples ${l.adaptivePhaseCodes.counts.map(x=>`${x.code} ×${x.samples}`).join(' · ')}. Numeric codes are not interpreted as named states. Generation counters alone do not establish lifecycle transitions.</div>`);
     if(r.observedHiddenToVisibleTransitions)extra.push(`<div><strong>Tab reactivation pressure:</strong> ${r.pairedFreshPressureTransitions}/${r.observedHiddenToVisibleTransitions} observed hidden-to-visible transitions paired with fresh same-document pressure samples within 10min before / 2min after (${r.nearPairedFreshPressureTransitions} within 30s on both sides); ${r.missingBefore} missing before / ${r.missingAfter} missing after. Heap median paired delta ${mb(r.metrics.heapBytes.medianPairedDelta)}, DOM ${r.metrics.domElements.medianPairedDelta??'unknown'}, mounted messages ${r.metrics.mountedMessages.medianPairedDelta??'unknown'}. Fresh post-activation samples ${r.observedFreshAfter}, median observation delay ${ms(r.afterSampleDelays.medianMs)}ms; ${r.postTaskWindows.windowsWithRetainedTasks} windows with retained Long Tasks, ${r.postInputWindows.windowsWithRetainedSlowInputs} with slow input. <em>Observation delays are not wake latency.</em></div>`);
     if(m.thirdPartyResources.rows)extra.push(`<div><strong>Third-party resource evidence:</strong> ${m.thirdPartyResources.rows} retained rows. ${m.thirdPartyResources.groups.filter(x=>x.hostGroup==='announcekit'||x.initiator==='frame').map(x=>`${esc(x.hostGroup)} / ${esc(x.initiator)} / ${esc(x.representation)}: ${x.reportedRequests} reported request(s)`).join(' · ')||'No AnnounceKit/frame-initiated rows retained'}. Individual and aggregate observations may overlap; not a frame census.</div>`);
     if(g.comparableDocuments)extra.push(`<div><strong>Retained JS heap growth:</strong> ${g.positiveDeltaDocuments}/${g.comparableDocuments} comparable document(s) increased, ${g.negativeDeltaDocuments} decreased; median paired delta ${mb(g.medianPairedDeltaBytes)}. <em>Sampled same-document heap, not a leak diagnosis. Do not sum shared browser process memory.</em></div>`);
@@ -4609,6 +4646,8 @@ function renderOverview() {
     const p=s.counterDriver.performanceCoordination,m=p.maintenance,c=p.continuity;
     if(p.driverDocuments)extra.push(`<div><strong>Counter performance:</strong> ${p.driverDocuments} marked document(s) · ${p.performance.longTasks} Long Tasks · ${p.longTaskMsPerRetainedDocumentMinute??'?'} ms / retained document-minute · ${p.longTaskMsPerConfirmedDocumentNumber??'?'} ms / confirmed document-number. Reload dispatch markers ${m.requests}; observed same-tab navigation ${m.navigationObserved}; ready ${m.completed}; ambiguous ${m.ambiguous}; navigation not observed ${m.unobserved}. <em>Retained spans and confirmation observations are not complete runtime or generation coverage.</em></div>`);
     if(p.tabCohorts?.count)extra.push(`<div><strong>Counter tab cohorts:</strong> ${p.tabCohorts.count} observed tab identities; ${p.tabCohorts.rows.map((r,i)=>`#${i+1}: ${r.performance.longTasks} tasks · ${r.longTaskMsPerSuccessfulScopedHttpGeneration??'?'} ms / scoped HTTP success · ${r.activeLongTaskOverlapMsPerWindowMinute??'?'} ms active overlap / window-minute`).join(' | ')}. <em>Observed spans only; not a controlled benchmark.</em></div>`);
+    if(p.workloadComparison?.comparisons.length)extra.push(`<div><strong>Counter workload change:</strong> ${p.workloadComparison.comparisons.map(r=>`#${r.baselineCohort} → #${r.candidateCohort}: ${r.perSuccess.baseline} → ${r.perSuccess.candidate} ms / scoped HTTP success (${r.perSuccess.ratio??'?'}×; ${esc(r.classification)})`).join(' | ')}. <em>Descriptive comparison, not causal or controlled.</em></div>`);
+    if(p.phasePartition?.validTaskRows)extra.push(`<div><strong>Counter task interval partition:</strong> ${Object.entries(p.phasePartition.segmentsMs).filter(([,v])=>v>0).map(([k,v])=>`${esc(k)} ${v} ms`).join(' · ')}; ${p.phasePartition.missingOrInvalidTaskIntervals} unavailable/invalid intervals. <em>Exclusive interval segments, not CPU or paint latency.</em></div>`);
     const w=p.maintenanceProtocol;if(w&&(w.wireObservations||w.invalidWireObservations))extra.push(`<div><strong>Structured Counter maintenance:</strong> ${w.phaseObservations.reserved} reserved · ${w.phaseObservations.dispatched} dispatched · ${w.phaseObservations.cancelled} cancelled · ${w.unconflictedProducerCompletions} unconflicted producer completions · ${w.verifiedCompletions} independently correlated completions. Unified scoped dispatch attempts ${w.dispatchAttempts}; exact legacy co-emissions ${w.exactLegacyCoemissions}; identity conflicts ${w.identityConflicts}; terminal conflicts ${w.terminalConflicts}; ambiguous phases ${w.ambiguousPhases}; invalid retained observations ${w.invalidWireObservations}. <em>Legacy counts above are separate evidence views, not additional attempts. Retention and missing phases limit coverage.</em></div>`);
     if(w?.byDispatchVisibility){const v=w.byDispatchVisibility,q=w.phaseCoverage;extra.push(`<div><strong>Structured dispatch visibility:</strong> ${v.visible.producerCompletions} visible · ${v.hidden.producerCompletions} hidden · ${v.unknown.producerCompletions} unknown among unconflicted producer completions. ${q.completeTriples}/${q.cleanOperations} clean operations with all three retained phases; ${q.missingReservation} without reservation, ${q.missingDispatch} without dispatch, ${q.missingTerminal} without terminal. Missing phases do not establish failure.</div>`);}
     if(c.incompleteObservations)extra.push(`<div><strong>Network continuity:</strong> ${c.incompleteObservations} incomplete request observation(s) · explicit interruption times ${c.explicitInterruptionObservation} · later exact terminal observations ${c.withLaterTerminal} · incomplete identities without terminal ${c.withoutTerminal}. <em>Incomplete records are not HTTP results.</em></div>`);
@@ -4626,11 +4665,21 @@ function renderOverview() {
       : (s.qolTelemetry.version ? ` · QoL ${esc(s.qolTelemetry.version)}` : '');
     extra.push(`<div><strong>QoL compatibility:</strong> ${s.qolTelemetry.count} identity/telemetry sample(s)${versionText}${s.qolTelemetry.build ? ` · build ${esc(s.qolTelemetry.build)}` : ''}.${s.qolTelemetry.mixedVersions && s.qolTelemetry.latestEventVersion && s.qolTelemetry.latestEventVersion !== s.qolTelemetry.newestObservedVersion ? ` <em>The most recent heartbeat came from an older still-open tab (${esc(s.qolTelemetry.latestEventVersion)}); it is not treated as the current extension version.</em>` : ''}</div>`);
   }
+  if(s.qolDislikeEvidence){const d=s.qolDislikeEvidence,o=d.outcomes;if(Object.values(o).some(Boolean)||d.excludedRows||d.conflicts)extra.push(`<div><strong>Explicit QoL Dislike outcomes:</strong> ${o.confirmed} confirmed marker(s) · ${o.unconfirmed} unconfirmed · ${o.failed} explicit failure · ${o.unknown} unknown · ${d.reuseCandidates} same-document helper reuse candidates · ${d.pairedCloseRows} paired closure markers. Shared recommendation HTTP traffic excluded; not confirmed persistence or unique bots.</div>`);}
+  if(s.severeListingEvidence?.severeRows){const d=s.severeListingEvidence;extra.push(`<div><strong>Severe Long Task clusters:</strong> ${d.severeRows} task(s) ≥1s · ${d.clusterCount} clusters (${d.repeatedClusters} repeated) with ≤10s gaps in the same document and route. Summed task time is not continuous freeze time.</div>`);}
+  if(s.severeListingEvidence?.favoritesHeap?.comparableHeapDocuments){const h=s.severeListingEvidence.favoritesHeap,p=h.topPairs[0];extra.push(`<div><strong>Favorites heap/listing evidence:</strong> ${h.comparableHeapDocuments} comparable fresh sample pairs · ${h.positiveGrowthDocuments} grew${p?` · largest paired delta ${Math.round(p.deltaHeapBytes/1048576*10)/10} MiB, ${p.pairedListingSpans} exact listing spans within interval`:''}. Temporal context only; not leak or allocation attribution.</div>`);}
+  if(s.adaptivePhaseCoverage?.groups?.length)extra.push(`<div><strong>Adaptive phase coverage:</strong> ${s.adaptivePhaseCoverage.groups.map(x=>`${esc(x.version||'version unknown')} (${esc(x.versionBasis)}): code ${x.code}${x.explicitName?` (${esc(x.explicitName)})`:''} ×${x.samples}`).join(' · ')}. Unnamed codes remain unmapped.</div>`);
+  if(s.qolListingPerformance?.coverage?.candidateRows){const p=s.qolListingPerformance,f=p.routes.favorites,c=p.cardFiltering,y=c.yieldTiming,r=c.restarts,x=p.storageListingCorrelation;
+    extra.push(`<div><strong>Favorites storage churn:</strong> ${f.reads} read(s) / ${f.writes} write(s), ${f.successfulWrites} successful / ${f.failedWrites} failed / ${f.unknownWriteOutcome} unknown write outcomes · ${f.writeByteSamples} payload-size samples, ${f.approxWriteBytes==null?'unknown':formatBytes(f.approxWriteBytes)} approximate cumulative write payload · maximum read/write callback wall ${f.maxReadCallbackMs??'unknown'} / ${f.maxWriteCallbackMs??'unknown'}ms. Not physical disk traffic or CPU.</div>`);
+    extra.push(`<div><strong>Card filtering:</strong> ${c.outcomes.completed} completed · ${c.outcomes.cancelled} cancelled · ${c.outcomes.error} error · ${c.outcomes.skipped+c.outcomes.unknown} skipped/unknown. ${c.positiveErrorCountEnds}/${c.reportedErrorCountSamples} ends with positive reported error count. Explicit yield timing ${y.validSamples} valid / ${y.invalidSamples} invalid / ${y.missingSamples} unavailable${y.slowestWall?` · slowest timed wall ${y.slowestWall.wallMs}ms (${y.slowestWall.activeMs}ms reported active, ${y.slowestWall.yieldMs}ms explicit yield; ${esc(y.slowestWall.outcome)})`:''}. Active-minus-yield is not CPU.</div>`);
+    extra.push(`<div><strong>Listing restart and storage proximity:</strong> ${r.overlappingNextStarts} overlapping next starts / ${r.nextStartWithinWindow} next starts within ${r.windowMs}ms after cancellation, of ${r.pairedCancelledSpans} paired cancelled spans. ${x.spansWithEither}/${x.eligiblePairedListingSpans} listing spans overlapped a write callback or started within ${x.afterCallbackWindowMs}ms afterward in the same forwarding document and trace group. Excluded ${p.coverage.unscopedRows} unscoped and ${p.coverage.conflictingRows} conflicting rows. Temporal candidates, not causality.</div>`);
+  }
   if (s.qolTrace?.events) {
     const t=s.qolTrace, op=t.operations||{}, lc=t.longTaskCorrelation||{};
     const proto=(t.protocols||[]).map(x=>`${esc(x.protocol)} ×${x.count}`).join(', ');
     const top=op.top?.[0];
     extra.push(`<div><strong>QoL Trace:</strong> ${t.explicitTraceEvents.toLocaleString()} detailed event(s) · ${op.count.toLocaleString()} operation span(s) · ${(op.totalMs/1000).toFixed(2)}s summed operation <em>wall time (not CPU; nested spans double count)</em> · slow ≥50ms ${op.slow50}, ≥200ms ${op.slow200}, ≥1s ${op.slow1000}${top?` · top ${esc(top.label)} ${(top.totalMs/1000).toFixed(2)}s summed wall across ${top.runs} run(s)`:''}${t.deduplicatedEvents?` · ${t.deduplicatedEvents.toLocaleString()} duplicate transport event(s) collapsed`:''}${t.sequenceGaps?` · ${t.sequenceGaps.toLocaleString()} unobserved trace sequence position(s) (not proven lost events)`:' · no internal sequence holes observed'}${proto?` · protocol ${proto}`:''}.</div>`);
+    if(op.outcomes)extra.push(`<div><strong>QoL operation outcomes:</strong> ${op.outcomes.completed} completed · ${op.outcomes.cancelled} cancelled · ${op.outcomes.error} errors · ${op.outcomes.skipped} skipped · ${op.outcomes.unknown} unknown. Cancellation alone is not an error.</div>`);
     if (op.timingSummary) {const x=op.timingSummary;if(x.unionElapsedPerStreamMs!=null)extra.push(`<div><strong>QoL timing interpretation:</strong> union elapsed per page/session ${(x.unionElapsedPerStreamMs/1000).toFixed(2)}s (may overlap between tabs)${x.activeSamples?` · ${x.activeSamples} QoL-reported active sample(s), ${(x.reportedActiveSumMs/1000).toFixed(2)}s summed`:''}${x.synchronousCallSamples?` · ${x.synchronousCallSamples} initial synchronous-call sample(s), ${(x.reportedSynchronousCallSumMs/1000).toFixed(2)}s summed`:''}${x.queueSamples?` · ${x.queueSamples} queue-delay sample(s), ${(x.reportedQueueDelaySumMs/1000).toFixed(2)}s summed`:''}. <em>QoL active and synchronous timings are estimates supplied by QoL, not a CPU profiler. Do not subtract them from wall time to infer CPU time.</em></div>`);}
     if(t.sourceAggregates?.reports){const a=t.sourceAggregates;extra.push(`<div><strong>QoL Normal-mode aggregates:</strong> ${a.reportedItems.toLocaleString()} source-reported summarized event(s) across ${a.reports} aggregation report(s) · ${a.operationItems.toLocaleString()} operation item(s) · ${a.networkItems.toLocaleString()} network item(s)${a.top?.[0]?` · top ${esc(a.top[0].feature)} / ${esc(a.top[0].name)} (${a.top[0].count.toLocaleString()})`:''}. <em>These were summarized by QoL, not individually observed spans or CPU measurements; detailed span counts above intentionally exclude them.</em></div>`);}
     if(t.sequenceCoverage?.unobservedPositions){const c=t.sequenceCoverage;extra.push(`<div><strong>Trace sequence coverage:</strong> ${c.unobservedPositions.toLocaleString()} unobserved position(s) across ${c.streams} stream(s); QoL reported at least ${c.knownCoalesced.toLocaleString()} cumulative coalesced trace(s) in ${c.sourceAggregationReports} aggregation report(s). <em>These totals do not match one-to-one, and sequence holes alone do not establish transport loss.</em></div>`);}
@@ -4677,6 +4726,7 @@ function renderOverview() {
     const overlap = vd.mixedQolVersionOverlap ? ` · mixed-version overlap ${(vd.mixedQolVersionOverlap.durationMs/60000).toFixed(1)} min; older tabs were still emitting after ${esc(vd.mixedQolVersionOverlap.newestVersion)} first appeared` : '';
     extra.push(`<div><strong>QoL versions in loaded sample:</strong> ${versions}${overlap}.</div>`);
   }
+  if(vd.qolRuntimeVersionCoverage){const c=vd.qolRuntimeVersionCoverage;extra.push(`<div><strong>QoL runtime version coverage:</strong> ${c.documentCoverage.singleVersion} single-version document(s), ${c.documentCoverage.multipleVersions} mixed, ${c.documentCoverage.conflictingOrInvalid} conflicting/invalid, ${c.documentCoverage.noVersion} with no version evidence. ${c.attribution.explicit} explicit rows, ${c.attribution['single-version-document-context']} contextual rows; remaining rows not attributed. Context is not proof of installed version or runtime connection.</div>`);}
   if ((vd.inspectorVersions || []).length > 1) extra.push(`<div><strong>Inspector runtimes in loaded sample:</strong> ${vd.inspectorVersions.map(x => `${esc(x.version)} (${x.pageStarts} page start${x.pageStarts===1?'':'s'})`).join(' → ')}. <em>Already-open tabs can keep an older content script until reload/navigation.</em></div>`);
   const ac = s.attributionCounts;
   if (Object.values(ac).some(Boolean)) extra.push(`<div><strong>Attribution:</strong> confirmed QoL ${ac.qolConfirmed}, likely QoL ${ac.qolLikely}, native SpicyChat ${ac.spicychatNative}, third-party ${ac.thirdParty}, other extension ${ac.otherExtension}, unknown/mixed ${ac.unknownMixed}.</div>`);
@@ -5449,7 +5499,7 @@ async function exportJson() {
       exportPreparationTiming:{...receipt,outcome:'pre-compression',note:'Wall time; full export timing is available separately in the local viewer.'},
       exportedAt: new Date().toISOString(), extension: 'SpicyChat Inspector', version, versionMeaning:'legacy installed manifest version at export, not recording producer', installedVersionAtExport:version, exporterVersion:SCIRuntimeVersion.EXPORTER_VERSION, recordingProducerVersion:snapshot.runtimeEvidence.recordingProducerVersion, runtimeVersionEvidence:snapshot.runtimeEvidence, shareSafePseudonymized:shareSafe,
       storedEvents: total,
-      exportSnapshot:{method:"single-readonly-cursor",retainedEvents:total,serializedEvents:total,retentionAccounting:snapshot.retentionAccounting,scope:"retained records only; not recording completeness"},
+      exportSnapshot:{method:snapshot.timing.readMethod==='index-record-batches'?"single-readonly-index-record-batches":"single-readonly-cursor",retainedEvents:total,serializedEvents:total,retentionAccounting:snapshot.retentionAccounting,scope:"retained records only; not recording completeness"},
       note: 'Defense-in-depth sanitization is applied at capture/storage and again during export. Sensitive network payloads are metadata-only by default: chat text/history, persona text, account/profile fields, character-authoring text, Rulebook instructions/descriptions/labels, image uploads, third-party payloads, Lorebook entry content/keywords and native Memory text are redacted while diagnostic counts/IDs/status/model fields and fingerprints are retained where useful. Confirmed first-message render timing excludes unverified DOM signals. Export reads IndexedDB directly and uses gzip when supported. DOM batches retain aggregate counts but only a compact representative sample. Attribution is evidence-based.',
       summaryScope: 'full capture compact projection (not raw event count)', loadedSampleEvents: recentSampleCount,
       eventCountScopes:{storedEvents:total,fullProjectionEvents:fullCaptureVersions.summary?.totalEvents??null,recentLoadedSampleEvents:recentSampleCount,projectionOmitsLowValueEvents:true},

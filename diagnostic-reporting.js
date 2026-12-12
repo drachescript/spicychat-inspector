@@ -38,12 +38,16 @@ const SCI_REPORT = (() => {
     if(events.some(e=>e.type==='performance'&&e.subtype==='page-pressure'&&((count(e.inspectorSelfSample?.deliveryUnconfirmed)||0)>0||(count(e.inspectorSelfSample?.deliveryNotStored)||0)>0)))issues.push('delivery-not-fully-confirmed');
     return {scope:bounds?.scope||'provided-events',retainedEvents:retained,analyzedEvents:loaded,retentionLimit:cap,retentionPrunedEvents:retention?.completeSinceClear?retention.prunedEvents:null,retentionAccounting:retention,retentionPrunedSinceTrackingStarted:retention?.prunedEvents??null,retentionExcessRows:retained!==null&&cap!==null?Math.max(0,retained-cap):null,projectionOmittedRows:bounds?.scope==='full-retained-projection'&&retained!==null&&retained>=loaded?retained-loaded:null,viewerSampleOmittedRows:bounds?.scope==='ui-sample'&&retained!==null&&retained>=loaded?retained-loaded:null,retentionLimitBasis:cap===null?null:'configured limit, not an eviction count',firstTs:n(bounds?.firstTs)??null,lastTs:n(bounds?.lastTs)??null,documents:pages.size,documentsWithoutObservedStart:withoutStart,recordingStarts:boundaries.filter(e=>e.recording===true).length,recordingStops:boundaries.filter(e=>e.recording===false).length,mobileSamplingMarkers:mobiles.length,mobileDroppedEvents:sum(mobiles,e=>e.droppedEvents),domSkippedRecords:events.some(e=>e.type==='dom'&&e.subtype==='mutation-batch')?n(health.observerBudgetSkippedMutationRecords):null,missingExportTerminals:n(runs.outcomes?.['terminal-not-observed']),issues,status:!loaded?'empty':issues.length?'limitations-observed':'no-explicit-limitations-observed',note:'Retained observations only. A missing start or terminal may reflect scope, retention, sampling or an operation still running. Current retention cap is not historical deletion evidence. Pruning counts cover committed automatic deletions since tracking began; prior pruning is unknown unless tracking began on an empty or explicitly cleared database. No global completeness guarantee.'};
   }
+  function observerOptimization(events){
+    const rows=events.filter(e=>e.type==='dom'&&e.subtype==='mutation-batch');
+    return {sampledBatches:rows.filter(e=>count(e.stats?.replyTextChecksCoalesced)!==null||count(e.stats?.fastSnapshotCacheHits)!==null).length,replyTextChecksCoalesced:sum(rows,e=>count(e.stats?.replyTextChecksCoalesced)),fastSnapshotCacheHits:sum(rows,e=>count(e.stats?.fastSnapshotCacheHits)),note:'Callback-local lookup reuse counts only; legacy samples stay unavailable. No inference of saved CPU time.'};
+  }
   function selfPerformance(events,health={}){
     const latest=new Map(),samples=[];let unscoped=0;
     for(const e of events){if(e.type!=='performance'||e.subtype!=='page-pressure')continue;const p=selfSample(e.inspectorSelfSample);if(!p)continue;samples.push(p);if(!e.pageId||p.captureEpoch==null){unscoped++;continue;}const key=JSON.stringify([e.tabId??null,e.pageId]);const old=latest.get(key);if(!old||n(e.ts)!==null&&e.ts>=old.ts)latest.set(key,{ts:n(e.ts)??0,p});}
     const rows=[...latest.values()].map(x=>x.p);
     const calls=sum(samples,x=>x.sampledEmitCalls),ms=sum(samples,x=>x.sampledEmitWallMs);
-    return {pressureSamples:samples.length,sampledEmitCalls:calls,sampledEmitWallMs:ms,meanSampledEmitWallMs:calls>0&&ms!==null?ms/calls:null,maxSampledEmitWallMs:max(samples,x=>x.maxSampledEmitWallMs),latestDeliveryScopes:rows.length,unscopedDeliverySamples:unscoped,deliverySubmitted:sum(rows,x=>x.deliverySubmitted),deliveryStored:sum(rows,x=>x.deliveryStored),deliveryNotStored:sum(rows,x=>x.deliveryNotStored),deliveryUnconfirmed:sum(rows,x=>x.deliveryUnconfirmed),deliveryPending:sum(rows,x=>x.deliveryPending),peakQueueDepth:max(samples,x=>x.queueDepth),observerCallbacks:n(health.observerCallbacks),observerWallMs:n(health.inspectorObserverWallMs),observerMeasuredMs:n(health.inspectorObserverMs),observerContaminatedWallMs:n(health.observerTimingContaminatedWallMs),flushMs:n(health.inspectorFlushMs),note:'One in 32 eligible emit calls is timed; sample intervals are non-overlapping within a capture epoch. Wall time includes synchronous queue/dispatch work, not CPU or async storage. Delivery counters are cumulative per document lifetime; only the latest snapshot per document is used. Pending is not failed. Not an estimate of total Inspector overhead.'};
+    return {pressureSamples:samples.length,sampledEmitCalls:calls,sampledEmitWallMs:ms,meanSampledEmitWallMs:calls>0&&ms!==null?ms/calls:null,maxSampledEmitWallMs:max(samples,x=>x.maxSampledEmitWallMs),latestDeliveryScopes:rows.length,unscopedDeliverySamples:unscoped,deliverySubmitted:sum(rows,x=>x.deliverySubmitted),deliveryStored:sum(rows,x=>x.deliveryStored),deliveryNotStored:sum(rows,x=>x.deliveryNotStored),deliveryUnconfirmed:sum(rows,x=>x.deliveryUnconfirmed),deliveryPending:sum(rows,x=>x.deliveryPending),peakQueueDepth:max(samples,x=>x.queueDepth),observerCallbacks:n(health.observerCallbacks),observerWallMs:n(health.inspectorObserverWallMs),observerMeasuredMs:n(health.inspectorObserverMs),observerContaminatedWallMs:n(health.observerTimingContaminatedWallMs),flushMs:n(health.inspectorFlushMs),observerOptimization:health.observerOptimization??observerOptimization(events),note:'One in 32 eligible emit calls is timed; sample intervals are non-overlapping within a capture epoch. Wall time includes synchronous queue/dispatch work, not CPU or async storage. Delivery counters are cumulative per document lifetime; only the latest snapshot per document is used. Pending is not failed. Not an estimate of total Inspector overhead.'};
   }
   function comparison(meta){
     if(!meta||meta.extension!=='SpicyChat Inspector'||!meta.fullCaptureVersions?.summary)throw Error('Unsupported Inspector export: full retained summary required.');
@@ -234,7 +238,100 @@ const SCI_REPORT = (() => {
   }
   // Report-only multi-tab evidence. All output labels are fixed; scope keys are
   // internal only. Never infer OS process membership, CPU or memory ownership.
-  const lifecycleCounterKeys=['hiddenSkips','optionalHiddenModuleDeferrals','optionalHydrationModuleDeferrals','optionalStartupBatchGrants','optionalStartupBatchBypasses','optionalStartupWaitMs','optionalStartupRecencyWaitMs','researchSlowDeferrals','researchSlowWaitMs'];
+  // QoL v2 retained telemetry. Source values only; no capture-side hooks.
+  const adaptiveCounterKeys=['adaptiveLifecycleTransitions','adaptiveLifecycleBackgroundEntries','adaptiveLifecycleIdleEntries','adaptiveLifecycleDeepEntries','adaptiveLifecycleResumes','adaptiveLifecycleHiddenWallMs','adaptiveLifecycleProtectionBypasses','adaptiveLifecycleReleaseBypasses','adaptiveLifecycleCacheReleases','adaptiveLifecycleReleasedCardEntries','adaptiveLifecycleReleasedRowEntries','adaptiveLifecycleReleasedMediaEntries','adaptiveGenerationObservedStarts','adaptiveGenerationObservedEnds','adaptiveLifecyclePanelDeferrals','adaptiveLifecyclePanelTimersCancelled','adaptiveLifecycleResumeDispatchSamples','adaptiveLifecycleResumeDispatchWallMs','adaptiveLifecycleLastResumeDispatchWallMs'];
+  const validDuration=v=>n(v)!==null&&v<=86400000;
+  const round10=v=>v===null?null:Math.round(v*10)/10;
+  const outcomeClass=v=>{
+    if(typeof v!=='string')return 'unknown';
+    const x=v.trim().toLowerCase();
+    if(/^(?:abort(?:ed)?|cancel(?:led|ed)?)$/.test(x))return 'cancelled';
+    if(/^(?:fail(?:ed|ure)?|error|exception|timeout|timed-out|rejected)$/.test(x))return 'error';
+    if(/^(?:ok|success|successful|succeeded|complete|completed|true)$/.test(x))return 'completed';
+    if(/^(?:skip|skipped|noop|no-op|unchanged|deferred)$/.test(x))return 'skipped';
+    return 'unknown';
+  };
+  // Explicit timingKind is required: generic unattributedWallMs is not yield time.
+  function yieldEvidence(e){
+    if(e?.type!=='qol'||e.subtype!=='operation-end')return null;
+    const p=e.payload||{}, prior=p.explicitYieldEvidence;
+    if(prior?.state==='invalid')return {state:'invalid'};
+    const ms=e.durationMs??p.durationMs;
+    const meta=[e.meta,p.meta,p.result?.meta,prior].filter(x=>x&&typeof x==='object');
+    const declared=meta.filter(x=>x.timingKind!==undefined);
+    if(!declared.some(x=>x.timingKind==='wall-minus-explicit-yield-not-cpu'))return null;
+    const active=meta.filter(x=>x.activeMs!==undefined).map(x=>x.activeMs),yielded=meta.filter(x=>x.yieldMs!==undefined).map(x=>x.yieldMs);
+    if(p.activeProcessingMs!=null)active.push(p.activeProcessingMs);
+    if(!validDuration(ms)||declared.some(x=>x.timingKind!=='wall-minus-explicit-yield-not-cpu')||!active.length||!yielded.length||!active.every(validDuration)||!yielded.every(validDuration)||Math.max(...active)-Math.min(...active)>0.2||Math.max(...yielded)-Math.min(...yielded)>0.2||Math.abs(active[0]+yielded[0]-ms)>0.2)return {state:'invalid'};
+    return {state:'valid',timingKind:'wall-minus-explicit-yield-not-cpu',activeMs:round10(active[0]),yieldMs:round10(yielded[0])};
+  }
+  const strictTrace=e=>{const d=scopeKey(e);return d&&e.traceProtocol==='dragon-spicychat-qol-diagnostics-v2'&&count(e.qolTraceGroup)!==null&&count(e.traceSeq)>0&&validTime(e.sourceTs)?JSON.stringify([d,e.qolTraceGroup]):null;};
+  const listingKind=e=>e.feature==='card-filtering'&&e.operation==='hide-cards'?'hide-cards':e.feature==='later-buttons'&&e.operation==='reconcile-listing'?'reconcile-listing':e.feature==='runtime-step'&&e.operation==='card hiding'?'card-hiding-dispatch':e.feature==='runtime-step'&&e.operation==='card hiding settled'?'card-hiding-settled':e.feature==='favorites'&&e.operation==='scan-native-favorites-pages'?'favorites-membership-scan':null;
+  const routeGroup=e=>{try{const u=new URL(e.pageUrl||e.url);if(u.protocol!=='https:'||!['spicychat.ai','www.spicychat.ai'].includes(u.hostname))return 'other-or-unknown';const p=u.pathname.replace(/^\/[a-z]{2}(?=\/)/,'').replace(/\/$/,'');return p==='/favorite-bots'?'favorites':p==='/chats'?'chat-list':p==='/discover'?'discovery':p===''?'home':'other-or-unknown';}catch(_){return 'other-or-unknown';}};
+  const low=(a,t,get)=>{let l=0,r=a.length;while(l<r){const m=(l+r)>>>1;if(get(a[m])<t)l=m+1;else r=m;}return l;};
+  function listingPerformance(events){
+    const traces=new Map(),docs=new Map(),ops=new Map(),storage=[],routeNames=['favorites','chat-list','discovery','home','other-or-unknown'];
+    let candidateRows=0,unscopedRows=0,duplicateRows=0,conflictingRows=0,ambiguousOperations=0,invalidOperationIntervals=0;
+    const doc=(d)=>{let x=docs.get(d);if(!x){x={ordinal:docs.size+1,storage:[],operations:[]};docs.set(d,x);}return x;};
+    const routes=Object.fromEntries(routeNames.map(k=>[k,{storageRows:0,reads:0,writes:0,successfulWrites:0,failedWrites:0,unknownWriteOutcome:0,writeByteSamples:0,approxWriteBytes:null,callbackSamples:0,maxReadCallbackMs:null,maxWriteCallbackMs:null,cardEnds:0,cardCompleted:0,cardCancelled:0,cardErrors:0,cardOther:0}]));
+    for(const e of events){
+      if(e.type!=='qol')continue;
+      const kind=listingKind(e),isStorage=e.subtype==='storage'&&e.feature==='favorites'&&['read','write'].includes(e.operation),isOp=kind&&['operation-start','operation-end'].includes(e.subtype);
+      if(!isStorage&&!isOp)continue;candidateRows++;
+      const stream=strictTrace(e),d=scopeKey(e);if(!stream||!d){unscopedRows++;continue;}
+      const p=e.payload||{},r={stream,d,route:routeGroup(e),kind: isStorage?'storage':kind,subtype:e.subtype,t:e.sourceTs,seq:e.traceSeq};
+      if(isStorage){Object.assign(r,{action:e.operation,phase:p.phase==='browser-callback-wait'?'browser-callback-wait':'other',forwarded:storageForwardingScope(e),ok:typeof p.ok==='boolean'?p.ok:null,bytes:count(e.approxBytes??p.approxBytes),duration:validDuration(e.durationMs??p.durationMs)?e.durationMs??p.durationMs:null});}
+      else {Object.assign(r,{id:typeof e.operationId==='string'&&e.operationId.length<=128&&e.operationId&&!/^\[.*\]$/.test(e.operationId)?e.operationId:null,outcome:outcomeClass(e.outcome??p.outcome),duration:validDuration(e.durationMs??p.durationMs)?e.durationMs??p.durationMs:null,yield:yieldEvidence(e),reportedErrors:count((e.counts??p.counts)?.errors)});}
+      const key=JSON.stringify([stream,r.seq]), sig=JSON.stringify(r),old=traces.get(key);
+      if(!old)traces.set(key,{r,sig,rows:1,conflict:false});else{old.rows++;if(old.sig!==sig)old.conflict=true;}
+    }
+    for(const x of traces.values()){
+      if(x.conflict){conflictingRows+=x.rows;continue;}duplicateRows+=x.rows-1;const r=x.r;const d=doc(r.d),route=routes[r.route];
+      if(r.kind==='storage'){
+        route.storageRows++;route[r.action==='write'?'writes':'reads']++;
+        if(r.action==='write'){route[r.ok===true?'successfulWrites':r.ok===false?'failedWrites':'unknownWriteOutcome']++;if(r.bytes!==null){route.writeByteSamples++;route.approxWriteBytes=(route.approxWriteBytes??0)+r.bytes;}}
+        if(r.phase==='browser-callback-wait'&&r.duration!==null){route.callbackSamples++;const k=r.action==='write'?'maxWriteCallbackMs':'maxReadCallbackMs';route[k]=Math.max(route[k]??0,r.duration);}
+        storage.push(r);d.storage.push(r);continue;
+      }
+      if(!r.id){ambiguousOperations++;continue;}
+      const k=JSON.stringify([r.stream,r.id]);let g=ops.get(k);if(!g){g={starts:[],ends:[]};ops.set(k,g);}g[r.subtype==='operation-start'?'starts':'ends'].push(r);
+    }
+    const ends=[],spans=[],yieldStats={validSamples:0,invalidSamples:0,missingSamples:0,reportedActiveSumMs:null,explicitYieldSumMs:null,maxActiveMs:null,maxYieldMs:null,slowestWall: null},outcomes={completed:0,cancelled:0,error:0,skipped:0,unknown:0};
+    let unmatchedStarts=0,unmatchedEnds=0,reportedErrorCountSamples=0,positiveErrorCountEnds=0;
+    for(const g of ops.values()){
+      if(g.starts.length>1||g.ends.length>1){ambiguousOperations++;continue;}
+      const s=g.starts[0],e=g.ends[0];if(!e){unmatchedStarts++;continue;}if(s&&(s.kind!==e.kind||s.route!==e.route||s.t>e.t||s.seq>=e.seq)){ambiguousOperations++;continue;}
+      if(!s)unmatchedEnds++;
+      ends.push(e);if(e.kind==='hide-cards'){
+        const row=routes[e.route];row.cardEnds++;outcomes[e.outcome]++;row[e.outcome==='completed'?'cardCompleted':e.outcome==='cancelled'?'cardCancelled':e.outcome==='error'?'cardErrors':'cardOther']++;
+        if(e.reportedErrors!==null){reportedErrorCountSamples++;if(e.reportedErrors>0)positiveErrorCountEnds++;}
+        const y=e.yield;if(!y)yieldStats.missingSamples++;else if(y.state!=='valid')yieldStats.invalidSamples++;else{
+          yieldStats.validSamples++;yieldStats.reportedActiveSumMs=(yieldStats.reportedActiveSumMs??0)+y.activeMs;yieldStats.explicitYieldSumMs=(yieldStats.explicitYieldSumMs??0)+y.yieldMs;
+          yieldStats.maxActiveMs=Math.max(yieldStats.maxActiveMs??0,y.activeMs);yieldStats.maxYieldMs=Math.max(yieldStats.maxYieldMs??0,y.yieldMs);
+          if(!yieldStats.slowestWall||e.duration>yieldStats.slowestWall.wallMs)yieldStats.slowestWall={wallMs:e.duration,activeMs:y.activeMs,yieldMs:y.yieldMs,outcome:e.outcome,route:e.route};
+        }
+      }
+      // No fabricated start: exact retained operation boundary pair required.
+      if(s&&e.duration!==null&&e.t>s.t&&Math.abs(e.t-s.t-e.duration)<=5){const sp={...e,start:s.t,startSeq:s.seq};spans.push(sp);doc(e.d).operations.push(sp);}else if(s)invalidOperationIntervals++;
+    }
+    for(const k of ['reportedActiveSumMs','explicitYieldSumMs','maxActiveMs','maxYieldMs'])yieldStats[k]=round10(yieldStats[k]);
+    // Candidate next start in same trace group, same feature and route. Overlap
+    // and short sequential restart reported separately; not a causal claim.
+    const startsByStream=new Map();for(const g of ops.values()){if(g.starts.length!==1||g.ends.length>1)continue;const s=g.starts[0],e=g.ends[0];if(s.kind!=='hide-cards'||e&&(s.kind!==e.kind||s.route!==e.route||s.t>e.t||s.seq>=e.seq))continue;const key=JSON.stringify([s.stream,s.route]);const a=startsByStream.get(key)||[];a.push(s);startsByStream.set(key,a);}
+    for(const a of startsByStream.values())a.sort((a,b)=>a.t-b.t||a.seq-b.seq);
+    const restarts={windowMs:1000,pairedCancelledSpans:0,routeUnavailableCancelledSpans:0,overlappingNextStarts:0,nextStartWithinWindow:0,noNearbyNextStart:0,ambiguousNextStarts:0};
+    for(const e of spans){if(e.kind!=='hide-cards'||e.outcome!=='cancelled')continue;if(e.route==='other-or-unknown'){restarts.routeUnavailableCancelledSpans++;continue;}restarts.pairedCancelledSpans++;const a=startsByStream.get(JSON.stringify([e.stream,e.route]))||[],i=low(a,e.start,x=>x.t);let j=i;while(j<a.length&&a[j].t===e.start&&a[j].seq<=e.startSeq)j++;const next=a[j];if(!next||next.t>e.t+1000){restarts.noNearbyNextStart++;continue;}if(a[j+1]?.t===next.t){restarts.ambiguousNextStarts++;continue;}if(next.t<e.t)restarts.overlappingNextStarts++;else restarts.nextStartWithinWindow++;}
+    // Count each eligible operation once, regardless of the number of storage
+    // callbacks. Compare only same-document/stream/route forwarding evidence.
+    const correlations={afterCallbackWindowMs:2000,eligiblePairedListingSpans:0,routeUnavailableListingSpans:0,spansOverlappingWriteCallback:0,spansStartingWithinWindowAfterWrite:0,spansWithEither:0,writeCallbacksWithKnownForwardingScope:0,writeCallbacksExcluded:0};
+    const byStream=new Map();for(const s of storage){if(s.action!=='write')continue;if(s.route==='other-or-unknown'||s.phase!=='browser-callback-wait'||!s.forwarded||s.duration===null||s.duration===0){correlations.writeCallbacksExcluded++;continue;}correlations.writeCallbacksWithKnownForwardingScope++;const k=JSON.stringify([s.stream,s.route]);const a=byStream.get(k)||[];a.push(s);byStream.set(k,a);}
+    for(const [k,a] of byStream){a.sort((a,b)=>a.t-b.t);let min=Infinity;for(let i=a.length-1;i>=0;i--){min=Math.min(min,a[i].t-a[i].duration);a[i].minStart=min;}}
+    for(const e of spans){if(e.kind==='favorites-membership-scan')continue;if(e.route==='other-or-unknown'){correlations.routeUnavailableListingSpans++;continue;}correlations.eligiblePairedListingSpans++;const a=byStream.get(JSON.stringify([e.stream,e.route]))||[];const i=low(a,e.start,x=>x.t),j=low(a,e.start-2000,x=>x.t);let strict=i;while(strict<a.length&&a[strict].t===e.start)strict++;const overlap=strict<a.length&&a[strict].minStart<e.t;const after=j<i||i<a.length&&a[i].t===e.start;if(overlap)correlations.spansOverlappingWriteCallback++;if(after)correlations.spansStartingWithinWindowAfterWrite++;if(overlap||after)correlations.spansWithEither++;}
+    const topDocuments=[...docs.values()].filter(d=>d.storage.length||d.operations.length).map(d=>({documentOrdinal:d.ordinal,favoritesStorageRows:d.storage.length,favoritesWrites:d.storage.filter(x=>x.action==='write').length,approxWriteBytes:sum(d.storage.filter(x=>x.action==='write'),x=>x.bytes),pairedListingSpans:d.operations.filter(x=>x.kind!=='favorites-membership-scan').length,pairedCancelledCardSpans:d.operations.filter(x=>x.kind==='hide-cards'&&x.outcome==='cancelled').length})).sort((a,b)=>(b.approxWriteBytes??0)-(a.approxWriteBytes??0)||b.pairedCancelledCardSpans-a.pairedCancelledCardSpans||a.documentOrdinal-b.documentOrdinal).slice(0,20);
+    return {schemaVersion:1,coverage:{candidateRows,unscopedRows,duplicateRows,conflictingRows,ambiguousOperations,invalidOperationIntervals,unmatchedStarts,unmatchedEnds,exactPairedSpans:spans.length},routes,cardFiltering:{outcomes,reportedErrorCountSamples,positiveErrorCountEnds,yieldTiming:yieldStats,restarts},storageListingCorrelation:correlations,topDocuments,note:'Retained explicit v2 events only; summary aggregates excluded. Approximate payload bytes are not disk writes; callback wall time and active-minus-yield are not CPU. Start/end pairs require same tab, document, trace group, operation ID and compatible timestamps. Forwarding document is not storage executor. Restart and storage overlaps require a recognized listing route and are temporal candidates, not causes; nested spans may overlap. Missing or conflicting evidence is excluded, not treated as zero.'};
+  }
+
+  const lifecycleCounterKeys=['hiddenSkips','optionalHiddenModuleDeferrals','optionalHydrationModuleDeferrals','optionalStartupBatchGrants','optionalStartupBatchBypasses','optionalStartupWaitMs','optionalStartupRecencyWaitMs','researchSlowDeferrals','researchSlowWaitMs',...adaptiveCounterKeys];
   const positiveDeferralKeys=['hiddenSkips','optionalHiddenModuleDeferrals','optionalHydrationModuleDeferrals','researchSlowDeferrals'];
   const stateLabels=['focused','visible-unfocused','visible-focus-unknown','hidden','unknown'];
   const linkLabels=['trace-received','handshake-only','no-response'];
@@ -256,6 +353,8 @@ const SCI_REPORT = (() => {
       const src=p.counters?.scheduler,compact=p.lifecycleEvidence?.counters,values={};
       for(const k of lifecycleCounterKeys){const a=[src?.[k],compact?.[k]].filter(x=>x!==undefined);if(a.length&&a.every(v=>k.endsWith('Ms')?n(v)!==null&&v<=Number.MAX_SAFE_INTEGER:count(v)!==null)&&a.every(v=>v===a[0]))values[k]=a[0];}
       if(Object.keys(values).length)out.counters=values;
+      const phase=[src?.adaptiveLifecyclePhase,p.lifecycleEvidence?.adaptiveLifecyclePhase].filter(x=>x!==undefined);if(phase.length&&phase.every(x=>Number.isSafeInteger(x)&&x>=0&&x<=255&&x===phase[0]))out.adaptiveLifecyclePhase=phase[0];
+      const names=[src?.adaptiveLifecyclePhaseName,p.lifecycleEvidence?.adaptiveLifecyclePhaseName].filter(x=>x!==undefined);if(names.length&&names.every(x=>["foreground","background","idle","deep-sleep","protected","disabled"].includes(x)&&x===names[0]))out.adaptiveLifecyclePhaseName=names[0];
       const env=p.environment,prior=p.lifecycleEvidence?.environment,envOut={};
       for(const [k,ok] of [['visibilityState',v=>['visible','hidden'].includes(v)],['focused',v=>typeof v==='boolean']]){const a=[env?.[k],prior?.[k]].filter(x=>x!==undefined);if(a.length&&a.every(ok)&&a.every(v=>v===a[0]))envOut[k]=a[0];}
       if(Object.keys(envOut).length)out.environment=envOut;
@@ -279,9 +378,79 @@ const SCI_REPORT = (() => {
     if(requests===null||requests===0)return null;
     return {hostGroup:named,initiator,representation:batch?'summary':'individual',requests,reportedTransferBytes:n(batch?e.totalTransferSize:e.transferSize),reportedDurationMs:n(batch?e.totalDurationMs:e.durationMs)};
   }
+  // Explicit QoL Dislike terminals only; shared recommendation HTTP traffic is
+  // deliberately excluded. Helper correlation is a bounded temporal candidate.
+  function dislikeEvidence(events){
+    const markers=new Map(),helpers=new Map();let excludedRows=0,duplicates=0,conflicts=0;
+    const helperTarget=e=>{try{const u=new URL(e.pageUrl||e.to||e.url||e.href);if(u.origin!=='https://spicychat.ai'||u.searchParams.get('dsQuickDislike')!=='1')return null;return /^\/chat\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/|$)/i.exec(u.pathname)?.[1]??null;}catch(_){return null;}};
+    const knownFailure=new Set(['rating-button-not-found','rating-request-failed','unavailable','rating-timeout','timeout']);
+    for(const e of events){
+      if(e.type==='lifecycle'&&['page-start','route-change','page-hide'].includes(e.subtype)&&scopeKey(e)&&validTime(e.ts)){
+        const target=helperTarget(e);if(target||e.subtype==='page-hide'){const k=scopeKey(e),a=helpers.get(k)||[];a.push({t:e.ts,kind:e.subtype,target,tab:e.tabId});helpers.set(k,a);}
+      }
+      if(e.type!=='qol'||e.feature!=='quick-dislike'||!['quickdislikecompleted','quickdislikefailed','quickdislikeattemptclosed'].includes(e.subtype))continue;
+      const p=e.payload||{},stream=strictTrace(e),t=p.backgroundTs,seq=count(p.backgroundSeq);
+      if(!stream||!validTime(t)||seq===null||p.source!=='background'||Math.abs(t-e.sourceTs)>2000){excludedRows++;continue;}
+      const status=p.status??e.status, outcome=e.subtype==='quickdislikecompleted'&&status==='disliked'?'confirmed':status==='native-rating-result-unknown'?'unconfirmed':e.subtype==='quickdislikefailed'&&knownFailure.has(status)?'failed':'unknown';
+      const r={stream,t,seq,kind:e.subtype,outcome,status:status==='disliked'||status==='native-rating-result-unknown'||knownFailure.has(status)?status:'other-or-unreported',elapsed:validDuration(p.elapsedMs)?p.elapsedMs:null,helperTab:e.subtype==='quickdislikeattemptclosed'?count(p.tabId):null};
+      const k=JSON.stringify([stream,seq]),sig=JSON.stringify(r),old=markers.get(k);if(old){old.rows++;if(old.sig!==sig)old.conflict=true;}else markers.set(k,{r,sig,rows:1,conflict:false});
+    }
+    const streams=new Map();for(const m of markers.values()){if(m.conflict){conflicts+=m.rows;continue;}duplicates+=m.rows-1;const a=streams.get(m.r.stream)||[];a.push(m.r);streams.set(m.r.stream,a);}
+    const docs=[...helpers.values()];for(const a of docs)a.sort((a,b)=>a.t-b.t);
+    const outcomes={confirmed:0,unconfirmed:0,failed:0,unknown:0};let closeRows=0,pairedCloseRows=0,reuseCandidates=0,alternatingPairs=0;const timeline=[];
+    for(const rows of streams.values()){
+      rows.sort((a,b)=>a.seq-b.seq);let prev=null,close=null;
+      for(const r of rows){if(r.kind==='quickdislikeattemptclosed'){closeRows++;close=r;continue;}
+        outcomes[r.outcome]++;const item={endTs:r.t,elapsedMs:r.elapsed,outcome:r.outcome,reason:r.status,closure:'not-linked',helperReuse:'not-established'};
+        if(close&&close.seq+1===r.seq&&close.t<=r.t&&r.t-close.t<=2000&&close.status===r.status&&close.helperTab!==null){pairedCloseRows++;item.closure='adjacent-explicit-helper-close';
+          if(prev?.outcome==='confirmed'&&r.outcome==='unconfirmed'&&prev.elapsed!==null&&r.elapsed!==null&&prev.t<r.t){alternatingPairs++;
+            // A unique helper document started around the preceding completion's
+            // estimated start, then changed target and hid before the close.
+            const candidates=docs.filter(a=>a.some(x=>x.kind==='page-start'&&Math.abs(x.t-(prev.t-prev.elapsed))<=2000&&x.t<=prev.t));
+            if(candidates.length===1){const a=candidates[0],start=a.find(x=>x.kind==='page-start');const changes=a.filter(x=>x.kind==='route-change'&&x.t>prev.t&&x.t<=r.t&&x.target!==start.target);
+              if(start.tab===close.helperTab&&changes.length===1&&Math.abs(changes[0].t-(r.t-r.elapsed))<=2000&&a.some(x=>x.kind==='page-hide'&&x.t>=changes[0].t&&x.t<=close.t)){reuseCandidates++;item.helperReuse='same-document-target-change-temporal-candidate';item.targetChangeTs=changes[0].t;item.previousCompletionTs=prev.t;}
+            }
+          }
+        }
+        timeline.push(item);prev=r;close=null;
+      }
+    }
+    return {schemaVersion:1,outcomes,closeRows,pairedCloseRows,alternatingPairs,reuseCandidates,excludedRows,duplicates,conflicts,recent:timeline.sort((a,b)=>a.endTs-b.endTs).slice(-60),note:'Explicit QoL terminals, not unique bots or verified server persistence. Close markers are not additional attempts. Same-document helper reuse is a temporal candidate, not exact bot association. Shared Less Like/Dislike HTTP responses are excluded. Missing markers do not prove failure.'};
+  }
+  function severeListingEvidence(events){
+    const docs=new Map();let invalidSevereRows=0;const doc=k=>{let d=docs.get(k);if(!d){d={tasks:[],pressure:[],ops:new Map(),boundaries:[],routeChanges:[]};docs.set(k,d);}return d;};
+    for(const e of events){const k=scopeKey(e);if(!k)continue;const route=routeGroup(e);
+      if(e.type==='performance'&&e.subtype==='long-task'&&n(e.durationMs)>=1000){const a=e.entryStartTs,b=e.entryEndTs;if(!Number.isFinite(a)||!Number.isFinite(b)||b<=a||Math.abs(b-a-e.durationMs)>2){invalidSevereRows++;continue;}doc(k).tasks.push({a,b,ms:e.durationMs,route});}
+      if(e.type==='performance'&&e.subtype==='page-pressure'&&route==='favorites'&&validTime(e.ts)&&e.pressureSampleMode==='full'&&e.pressureCacheDecision!=='reused'&&n(e.jsHeapUsedBytes)>0)doc(k).pressure.push({t:e.ts,bytes:e.jsHeapUsedBytes});
+      if(e.type==='lifecycle'&&validTime(e.ts)&&['page-start','recording-boundary','page-hide','page-freeze','page-resume'].includes(e.subtype))doc(k).boundaries.push(e.ts);
+      if(e.type==='lifecycle'&&e.subtype==='route-change'&&validTime(e.ts))doc(k).routeChanges.push({t:e.ts,route});
+      const stream=strictTrace(e),kind=listingKind(e);if(route==='favorites'&&stream&&kind&&['operation-start','operation-end'].includes(e.subtype)&&typeof e.operationId==='string'&&e.operationId.length<=128&&e.operationId&&!/^\[.*\]$/.test(e.operationId)){
+        const d=doc(k),id=JSON.stringify([stream,e.operationId]),g=d.ops.get(id)||{start:new Map(),end:new Map()};const a=e.subtype==='operation-start'?g.start:g.end;const r={t:e.sourceTs,seq:e.traceSeq,kind,ms:e.durationMs??e.payload?.durationMs};a.set(JSON.stringify(r),r);d.ops.set(id,g);
+      }
+    }
+    let severeRows=0,clusterCount=0,repeatedClusters=0,comparableHeapDocuments=0;const clusters=[],growth=[];
+    for(const d of docs.values()){
+      const unique=[...new Map(d.tasks.map(t=>[JSON.stringify(t),t])).values()].sort((a,b)=>a.a-b.a||a.b-b.b);severeRows+=unique.length;let c=null;
+      const finish=()=>{if(!c)return;clusterCount++;if(c.tasks>=2)repeatedClusters++;clusters.push(c);};
+      for(const t of unique){if(!c||t.route!==c.route||t.a-c.endTs>10000||d.boundaries.some(b=>b>c.endTs&&b<=t.a)||d.routeChanges.some(b=>b.t>c.endTs&&b.t<=t.a)){finish();c={route:t.route,startTs:t.a,endTs:t.b,tasks:0,sumTaskMs:0,maxTaskMs:0};}c.tasks++;c.endTs=Math.max(c.endTs,t.b);c.sumTaskMs+=t.ms;c.maxTaskMs=Math.max(c.maxTaskMs,t.ms);}finish();
+      const p=[...new Map(d.pressure.map(x=>[JSON.stringify(x),x])).values()].sort((a,b)=>a.t-b.t);if(p.length<2)continue;const first=p[0],last=p.at(-1);if(first.t>=last.t||p.some((x,i)=>i&&p[i-1].t===x.t&&p[i-1].bytes!==x.bytes)||d.boundaries.some(t=>t>first.t&&t<=last.t)||d.routeChanges.some(x=>x.t>first.t&&x.t<=last.t&&x.route!=='favorites'))continue;
+      comparableHeapDocuments++;let pairedListingSpans=0;const kinds={};for(const g of d.ops.values()){if(g.start.size!==1||g.end.size!==1)continue;const a=[...g.start.values()][0],b=[...g.end.values()][0];if(a.kind!==b.kind||a.seq>=b.seq||a.t<first.t||b.t>last.t||b.t<=a.t||!validDuration(b.ms)||Math.abs(b.t-a.t-b.ms)>5)continue;pairedListingSpans++;kinds[a.kind]=(kinds[a.kind]||0)+1;}
+      growth.push({firstTs:first.t,lastTs:last.t,beforeBytes:first.bytes,afterBytes:last.bytes,deltaHeapBytes:last.bytes-first.bytes,pairedListingSpans,listingKinds:kinds,severeTasks:unique.filter(t=>t.route==='favorites'&&t.a>=first.t&&t.b<=last.t).length});
+    }
+    return {schemaVersion:1,severeRows,invalidSevereRows,clusterGapMs:10000,clusterCount,repeatedClusters,topClusters:clusters.sort((a,b)=>b.sumTaskMs-a.sumTaskMs||a.startTs-b.startTs).slice(0,20),favoritesHeap:{comparableHeapDocuments,positiveGrowthDocuments:growth.filter(x=>x.deltaHeapBytes>0).length,topPairs:growth.sort((a,b)=>b.deltaHeapBytes-a.deltaHeapBytes||a.firstTs-b.firstTs).slice(0,20)},note:'Severe Long Tasks >=1000ms, clustered by same document/route and <=10s gap. Summed task time is not continuous freeze time. Fresh same-document Favorites pressure samples only, no intervening retained boundaries; paired listing operations are temporal context, not heap attribution or leak evidence.'};
+  }
+  // A phase name is only accepted if the producer explicitly supplies it.
+  // Numeric codes have no global mapping contract; support snapshot code 2
+  // was described as background, not a complete mapping of all releases.
+  function lifecyclePhaseCoverage(events){
+    const groups=new Map(),resolve=qolVersionContext(events).resolve;for(const e of events){if(e.type!=='qol'||e.subtype!=='metrics')continue;const x=lifecycleSample(e),k=scopeKey(e);if(!k||x?.adaptiveLifecyclePhase===undefined)continue;const {version:v,basis}=resolve(e),code=x.adaptiveLifecyclePhase,name=x.adaptiveLifecyclePhaseName??null,key=JSON.stringify([v,basis,code,name]);const g=groups.get(key)||{version:v,versionBasis:basis,code,explicitName:name,samples:0,docs:new Set()};g.samples++;g.docs.add(k);groups.set(key,g);}
+    return {groups:[...groups.values()].map(({docs,...g})=>({...g,documents:docs.size})).sort((a,b)=>String(a.version).localeCompare(String(b.version))||a.code-b.code||String(a.explicitName).localeCompare(String(b.explicitName))||a.versionBasis.localeCompare(b.versionBasis)),note:'Explicit version or earlier single-version document context (separate basis). Explicit producer phase names only. Numeric codes without a supplied name stay unmapped; external support text is not silently joined to individual recording samples.'};
+  }
+
   function multiTabEvidence(events){
     const blank=()=>({longTaskRows:0,longTaskMs:0,frameRows:0,frameBlockingSamples:0,frameBlockingMs:null,mutationBatches:0,observerCallbackSamples:0,observerCallbacks:null,observerWallSamples:0,observerWallMs:null,pressureSamples:0,freshFullSamples:0,peakHeapBytes:null,peakDomElements:null,qolMetricRows:0,qolDeferralEvidenceRows:0});
     const byState=Object.fromEntries(stateLabels.map(k=>[k,blank()])),docs=new Map(),resources=new Map(),lifecycle={metricRows:0,handshakeRows:0,activeHandshakeRows:0,otherRunStateRows:0,linkStatusRows:Object.fromEntries(linkLabels.map(k=>[k,0])),unknownLinkStatusRows:0,pageFreezeRows:0,pageResumeRows:0,fields:Object.fromEntries(lifecycleCounterKeys.map(k=>[k,{samples:0,maximumReported:null,positiveSamples:0}]))};
+    const adaptivePhases=new Map();let adaptivePhaseSamples=0;
     let unscopedRows=0,invalidTaskRows=0,invalidFrameRows=0,unscopedResourceRows=0,resourceRows=0;
     const measure=(r,k,v)=>{if(n(v)!==null){r[k]=(r[k]??0)+v;}};
     const fresh=e=>e.pressureSampleMode==='full'&&e.pressureCacheDecision!=='reused';
@@ -308,7 +477,7 @@ const SCI_REPORT = (() => {
       }else if(e.type==='dom'&&s==='mutation-batch'){
         row.mutationBatches++;if(count(e.stats?.observerCallbacks)!==null){row.observerCallbackSamples++;measure(row,'observerCallbacks',e.stats.observerCallbacks);}if(n(e.stats?.inspectorObserverWallMs)!==null){row.observerWallSamples++;measure(row,'observerWallMs',e.stats.inspectorObserverWallMs);}
       }else if(q&&['metrics','handshake'].includes(s)){
-        const x=lifecycleSample(e);if(s==='metrics'){row.qolMetricRows++;if(x?.counters){lifecycle.metricRows++;if(d)d.lifecycleMetricRows++;if(positiveDeferralKeys.some(k=>x.counters[k]>0)){row.qolDeferralEvidenceRows++;if(d)d.positiveDeferralRows++;}for(const [k,value] of Object.entries(x.counters)){const f=lifecycle.fields[k];f.samples++;f.maximumReported=Math.max(f.maximumReported??0,value);if(value>0)f.positiveSamples++;}}}
+        const x=lifecycleSample(e);if(s==='metrics'){row.qolMetricRows++;if(x?.adaptiveLifecyclePhase!==undefined){adaptivePhaseSamples++;adaptivePhases.set(x.adaptiveLifecyclePhase,(adaptivePhases.get(x.adaptiveLifecyclePhase)||0)+1);}if(x?.counters){lifecycle.metricRows++;if(d)d.lifecycleMetricRows++;if(positiveDeferralKeys.some(k=>x.counters[k]>0)){row.qolDeferralEvidenceRows++;if(d)d.positiveDeferralRows++;}for(const [k,value] of Object.entries(x.counters)){const f=lifecycle.fields[k];f.samples++;f.maximumReported=Math.max(f.maximumReported??0,value);if(value>0)f.positiveSamples++;}}}
         else {lifecycle.handshakeRows++;if(x?.runState==='active'&&x?.presenceState==='present'){lifecycle.activeHandshakeRows++;if(d)d.activeHandshakes++;if(d&&e.payload?.reason==='visible')d.timeline.push({kind:'handshake',t:e.ts});}else if(x?.runState==='other')lifecycle.otherRunStateRows++;}
       }else if(p&&s==='qol-trace-link-status'){
         if(linkLabels.includes(e.status)){lifecycle.linkStatusRows[e.status]++;if(d)d.links.add(e.status);}else lifecycle.unknownLinkStatusRows++;
@@ -358,11 +527,36 @@ const SCI_REPORT = (() => {
     const documentCoverage={withSchedulerSamples:0,withPositiveDeferralSamples:0,withExplicitActiveHandshake:0,withTraceReceived:0,withNoResponse:0,withBothTraceReceivedAndNoResponse:0,withPositiveDeferralsAndTraceReceived:0};
     for(const d of docs.values()){if(d.lifecycleMetricRows)documentCoverage.withSchedulerSamples++;if(d.positiveDeferralRows)documentCoverage.withPositiveDeferralSamples++;if(d.activeHandshakes)documentCoverage.withExplicitActiveHandshake++;if(d.links.has('trace-received'))documentCoverage.withTraceReceived++;if(d.links.has('no-response'))documentCoverage.withNoResponse++;if(d.links.has('trace-received')&&d.links.has('no-response'))documentCoverage.withBothTraceReceivedAndNoResponse++;if(d.positiveDeferralRows&&d.links.has('trace-received'))documentCoverage.withPositiveDeferralsAndTraceReceived++;}
     const growthPositive=growth.filter(x=>x.deltaHeapBytes>0),growthNegative=growth.filter(x=>x.deltaHeapBytes<0);
-    return {schemaVersion:1,scopedDocuments:docs.size,unscopedRows,byState,invalidTaskRows,invalidFrameRows,backgroundActivity:{basis:'hidden-at-observation',minuteMs:60000,minimumTaskRows:3,minimumTaskMs:250,flaggedDocuments:background.length,top:background.sort((a,b)=>b.peakMinute.ms-a.peakMinute.ms||a.documentOrdinal-b.documentOrdinal).slice(0,20)},qolLifecycle:{...lifecycle,documentCoverage,adaptiveLifecycleState:'not-verified',note:'Existing handshake, trace link and intentional deferral samples only. Positive deferral samples and link states can coexist in a document and do not establish simultaneity. Counter maxima are not totals; absence, no-response or handshake-only is not proof of failure or intentional suspension. Browser freeze/resume markers are not QoL suspension. Future adaptive lifecycle fields require verified producer semantics.'},reactivation,thirdPartyResources:{rows:resourceRows,unscopedRows:unscopedResourceRows,groups:[...resources.values()].sort((a,b)=>a.hostGroup.localeCompare(b.hostGroup)||a.initiator.localeCompare(b.initiator)||a.representation.localeCompare(b.representation)),note:'Top-document Resource Timing observations only. Individual outliers and aggregates can overlap; never add representations. Frame initiator means a resource attributed to frame/iframe initiation, not a live frame count. Zero transfer may be cache or unavailable timing. No iframe census or shared-process ownership.'},memoryGrowth:{comparableDocuments:growthComparable,documentsWithoutComparableFreshHeap:growthMissing,positiveDeltaDocuments:growthPositive.length,negativeDeltaDocuments:growthNegative.length,unchangedDocuments:growth.length-growthPositive.length-growthNegative.length,medianPairedDeltaBytes:median(growth.map(x=>x.deltaHeapBytes)),topGrowth:growthPositive.sort((a,b)=>b.deltaHeapBytes-a.deltaHeapBytes||a.documentOrdinal-b.documentOrdinal).slice(0,20),note:'First/last fresh full page-pressure heap samples in the same document. Boundaries and native workload can confound comparisons; growth is not a leak. Browser JS heap may be shared across documents; never sum as process memory.'},note:'Visibility/focus at capture, not necessarily throughout task intervals. Long Task and animation frame observations can overlap; never add their durations as CPU. Background candidates are fixed UTC minute bins, not continuous activity. Missing samples are not zero activity. Reactivation pressure pairs are observational, same-document, within ten minutes before and two minutes after (existing hidden/visible pressure sampling cadence), near pairs within 30 seconds on either side reported separately; no intervening retained boundary. Post-activation activity uses a separate 30-second window. Observation delays are not restoration latency. No OS process/PID, shared-process memory or true CPU measurement is available.'};
+    return {schemaVersion:1,scopedDocuments:docs.size,unscopedRows,byState,invalidTaskRows,invalidFrameRows,backgroundActivity:{basis:'hidden-at-observation',minuteMs:60000,minimumTaskRows:3,minimumTaskMs:250,flaggedDocuments:background.length,top:background.sort((a,b)=>b.peakMinute.ms-a.peakMinute.ms||a.documentOrdinal-b.documentOrdinal).slice(0,20)},qolLifecycle:{...lifecycle,documentCoverage,adaptiveLifecycleState:adaptiveCounterKeys.some(k=>lifecycle.fields[k].positiveSamples&&/^adaptiveLifecycle(?:Transitions|BackgroundEntries|IdleEntries|DeepEntries|Resumes|CacheReleases)$/.test(k))?'positive-lifecycle-counter-evidence':adaptivePhaseSamples||adaptiveCounterKeys.some(k=>lifecycle.fields[k].samples)?'fields-observed-no-positive-transition-or-release':'not-verified',adaptivePhaseCodes:{samples:adaptivePhaseSamples,counts:[...adaptivePhases].sort((a,b)=>a[0]-b[0]).map(([code,samples])=>({code,samples}))},note:'Existing handshake, trace link and intentional deferral samples only. Positive deferral samples and link states can coexist in a document and do not establish simultaneity. Counter maxima are not totals; absence, no-response or handshake-only is not proof of failure or intentional suspension. Browser freeze/resume markers are not QoL suspension. Adaptive phase codes are retained as numeric observations without assigning state names. Positive generation counters do not establish lifecycle transitions; sampled release counts are not bytes or measured memory savings. Resume dispatch wall time is not full wake latency.'},reactivation,thirdPartyResources:{rows:resourceRows,unscopedRows:unscopedResourceRows,groups:[...resources.values()].sort((a,b)=>a.hostGroup.localeCompare(b.hostGroup)||a.initiator.localeCompare(b.initiator)||a.representation.localeCompare(b.representation)),note:'Top-document Resource Timing observations only. Individual outliers and aggregates can overlap; never add representations. Frame initiator means a resource attributed to frame/iframe initiation, not a live frame count. Zero transfer may be cache or unavailable timing. No iframe census or shared-process ownership.'},memoryGrowth:{comparableDocuments:growthComparable,documentsWithoutComparableFreshHeap:growthMissing,positiveDeltaDocuments:growthPositive.length,negativeDeltaDocuments:growthNegative.length,unchangedDocuments:growth.length-growthPositive.length-growthNegative.length,medianPairedDeltaBytes:median(growth.map(x=>x.deltaHeapBytes)),topGrowth:growthPositive.sort((a,b)=>b.deltaHeapBytes-a.deltaHeapBytes||a.documentOrdinal-b.documentOrdinal).slice(0,20),note:'First/last fresh full page-pressure heap samples in the same document. Boundaries and native workload can confound comparisons; growth is not a leak. Browser JS heap may be shared across documents; never sum as process memory.'},note:'Visibility/focus at capture, not necessarily throughout task intervals. Long Task and animation frame observations can overlap; never add their durations as CPU. Background candidates are fixed UTC minute bins, not continuous activity. Missing samples are not zero activity. Reactivation pressure pairs are observational, same-document, within ten minutes before and two minutes after (existing hidden/visible pressure sampling cadence), near pairs within 30 seconds on either side reported separately; no intervening retained boundary. Post-activation activity uses a separate 30-second window. Observation delays are not restoration latency. No OS process/PID, shared-process memory or true CPU measurement is available.'};
   }
+  // A row's directly reported version is distinct from its document context.
+  // Never relabel a mixed document with the last (or newest) version observed.
+  const validQolVersion=v=>typeof v==='string'&&/^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}$/.exec(v)?.[0]===v;
+  function directQolVersion(e){
+    if(e?.qolVersionEvidence?.state==='conflicting')return {state:'conflicting',version:null};
+    if(e?.qolVersionEvidence?.state==='invalid')return {state:'invalid',version:null};
+    const vs=[e?.qolVersion,e?.payload?.qolVersion,e?.qolIdentity?.version,e?.qolVersionEvidence?.version].filter(v=>v!=null&&v!=='');
+    if(!vs.length)return {state:'missing',version:null};
+    if(vs.some(v=>!validQolVersion(v)))return {state:'invalid',version:null};
+    if(new Set(vs).size!==1)return {state:'conflicting',version:null};
+    return {state:'explicit',version:vs[0]};
+  }
+  function qolVersionContext(events){
+    const relevant=e=>e.type==='qol'||e.type==='lifecycle'&&e.subtype==='page-start'||e.type==='dom'&&e.subtype==='mutation-batch'||e.type==='performance'&&['long-task','long-animation-frame'].includes(e.subtype);
+    const docs=new Map(),versions=new Map(),rows=events.filter(relevant);
+    const directRows={explicit:0,missing:0,invalid:0,conflicting:0};let unscopedRows=0;
+    for(const e of rows){const v=directQolVersion(e),k=scopeKey(e);directRows[v.state]++;if(!k||!validTime(e.ts)){unscopedRows++;continue;}let d=docs.get(k);if(!d){d={versions:new Map(),conflict:false};docs.set(k,d);}if(v.state==='conflicting'||v.state==='invalid')d.conflict=true;if(v.version){const old=d.versions.get(v.version);d.versions.set(v.version,Math.min(old??e.ts,e.ts));}}
+    const resolve=e=>{const v=directQolVersion(e);if(v.state==='explicit')return {version:v.version,basis:'explicit'};if(v.state==='conflicting'||v.state==='invalid')return {version:null,basis:v.state};const d=docs.get(scopeKey(e));if(!d||!validTime(e.ts))return {version:null,basis:'unscoped'};if(d.conflict||d.versions.size>1)return {version:null,basis:'mixed-or-conflicting-document'};if(!d.versions.size)return {version:null,basis:'no-version-evidence'};const [version,first]=d.versions.entries().next().value;if(e.ts<first)return {version:null,basis:'before-first-version-evidence'};return {version,basis:'single-version-document-context'};};
+    const documentCoverage={singleVersion:0,multipleVersions:0,conflictingOrInvalid:0,noVersion:0};
+    for(const d of docs.values()){if(d.conflict)documentCoverage.conflictingOrInvalid++;else if(d.versions.size>1)documentCoverage.multipleVersions++;else if(d.versions.size===1)documentCoverage.singleVersion++;else documentCoverage.noVersion++;}
+    const attribution={explicit:0,'single-version-document-context':0,'mixed-or-conflicting-document':0,'no-version-evidence':0,'before-first-version-evidence':0,unscoped:0,conflicting:0,invalid:0};
+    for(const e of rows){const v=resolve(e);attribution[v.basis]++;if(v.version){let x=versions.get(v.version);if(!x){x={version:v.version,explicitRows:0,contextRows:0};versions.set(v.version,x);}x[v.basis==='explicit'?'explicitRows':'contextRows']++;}}
+    return {resolve,report:{schemaVersion:1,relevantRows:rows.length,unscopedRows,directRows,scopedDocuments:docs.size,documentCoverage,attribution,versionCohorts:[...versions.values()].sort((a,b)=>a.version.localeCompare(b.version)),note:'QoL, page-start, DOM mutation, Long Task and Long Animation Frame rows only. Explicit version fields are separate from single-version document context; context requires earlier or simultaneous version evidence and no contradictory retained version. Unknown rows stay unknown. Does not prove current extension installation, continuous runtime presence, or comparable performance workloads.'}};
+  }
+
   function commonWorkloadWindows(a,b){
     const rows=meta=>{const w=meta?.fullCaptureVersions?.summary?.cumulativeWorkload?.comparisonBins;if(w?.widthMs!==300000||!Array.isArray(w.rows)||w.rows.length>576)return null;const m=new Map();for(const r of w.rows){if(!Number.isSafeInteger(r?.startTs)||r.startTs%300000||count(r.retainedObservations)===null||!r.retainedObservations||n(r.longTaskMs)===null||count(r.longTasksStarted)===null||count(r.missingTaskIntervals)===null||m.has(r.startTs))return null;m.set(r.startTs,r);}return m;};
     const x=rows(a),y=rows(b);if(!x||!y)return null;const keys=[...x.keys()].filter(k=>y.has(k)).sort((a,b)=>a-b);return {commonBins:keys.length,windowMs:keys.length*300000,firstTs:keys[0]??null,lastExclusiveTs:keys.length?keys.at(-1)+300000:null,baselineLongTasks:keys.length?sum(keys,k=>x.get(k).longTasksStarted):null,candidateLongTasks:keys.length?sum(keys,k=>y.get(k).longTasksStarted):null,baselineLongTaskMs:keys.length?sum(keys,k=>x.get(k).longTaskMs):null,candidateLongTaskMs:keys.length?sum(keys,k=>y.get(k).longTaskMs):null,baselineMissingTaskIntervals:keys.length?sum(keys,k=>x.get(k).missingTaskIntervals):null,candidateMissingTaskIntervals:keys.length?sum(keys,k=>y.get(k).missingTaskIntervals):null,note:'Common five-minute UTC bins with retained activity in both files, possibly non-contiguous. Excludes partial edge bins. No inference of complete coverage or same browser/profile.'};
   }
-  return {selfSample,project,coverage,retentionAccounting,selfPerformance,comparison,workload,commonWorkloadWindows,storageForwardingScope,startupAndDialogEvidence,coordinationSample,confirmationMode,multiTabEvidence,lifecycleSample};
+  return {observerOptimization,dislikeEvidence,severeListingEvidence,lifecyclePhaseCoverage,selfSample,project,coverage,retentionAccounting,selfPerformance,comparison,workload,commonWorkloadWindows,storageForwardingScope,startupAndDialogEvidence,coordinationSample,confirmationMode,multiTabEvidence,lifecycleSample,yieldEvidence,outcomeClass,listingPerformance,directQolVersion,qolVersionContext};
 })();

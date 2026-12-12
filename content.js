@@ -1708,6 +1708,7 @@ function quotaGenerationMetadata(v){
     return {
       totalMutations: 0, detailedChanges: 0, qolRelated: 0, qolOwned: 0, noOp: 0,
       researchStatusMutations: 0,
+      replyTextChecksCoalesced: 0, fastSnapshotCacheHits: 0,
       formattingSwapsCoalesced: 0, mobileSkippedMutationRecords: 0, mobileChildListOnly: IS_MOBILE_LIGHTWEIGHT,
       budgetSkippedMutationRecords: 0, budgetExceededCallbacks: 0, recordLimitCallbacks: 0,
       messageNodesAdded: 0, messageNodesRemoved: 0, observerCallbacks: 0,
@@ -2065,15 +2066,21 @@ function quotaGenerationMetadata(v){
     return false;
   }
 
-  function noteGenerationMessageDom(item, mutation) {
+  function noteGenerationMessageDom(item, mutation, callbackReplyChecks = null) {
     if (!item) return;
     // Retain a bounded, content-free history even if the DOM changes before
     // the network completion signal arrives (common with streamed responses).
     const now=Date.now();
     if (item.messageRelated || item.generationContentAdded === true || (item.messageNodesAdded || 0) > 0) {
       // Bound work in rapid/automated chats. A missed observation stays missing.
-      const pendingText=[...pendingGenerationRenders.values()].slice(-6);
-      for (const pending of pendingText) noteExactReplyText(pending,'post-response-mutation');
+      if (pendingGenerationRenders.size) {
+        const pendingText=[...pendingGenerationRenders.values()].slice(-6);
+        for (const pending of pendingText) {
+          if (callbackReplyChecks?.has(pending)) { domStats.replyTextChecksCoalesced++; continue; }
+          callbackReplyChecks?.add(pending);
+          noteExactReplyText(pending,'post-response-mutation');
+        }
+      }
     }
     const meaningful = item.generationContentAdded === true || (item.messageNodesAdded || 0) > 0;
     if (meaningful) {
@@ -2397,10 +2404,27 @@ function quotaGenerationMetadata(v){
     return count;
   }
 
+  function fastSnapshot(node, budget) {
+    if (!node) return null;
+    const cache = budget.snapshots;
+    if (cache.has(node)) { domStats.fastSnapshotCacheHits++; return cache.get(node); }
+    const skip = isInspectorNoise(node) || isLowValueHeadNode(node);
+    const result = {skip, description: null, messageRelated: undefined};
+    // A single high-fanout record must not retain an unbounded snapshot cache.
+    if (budget.snapshotCount < 512) { cache.set(node, result); budget.snapshotCount++; }
+    return result;
+  }
+  function fastDescription(node, budget) {
+    const snapshot = fastSnapshot(node, budget);
+    if (!snapshot || snapshot.skip) return null;
+    return snapshot.description ||= describeNodeFast(node, budget);
+  }
   function captureMutationFast(m, budget) {
-    if (isInspectorNoise(m.target) || isLowValueHeadNode(m.target)) return null;
-    const target = describeNodeFast(m.target, budget);
-    const item = { kind: m.type, target, added: [], removed: [], attribute: m.attributeName || null, messageRelated: (isNormalChatRoute() || isStoryRoute()) ? messageRelatedNode(m.target) : false, fastSummary: true };
+    const snapshot = fastSnapshot(m.target, budget);
+    if (!snapshot || snapshot.skip) return null;
+    const target = snapshot.description ||= describeNodeFast(m.target, budget);
+    if (snapshot.messageRelated === undefined) snapshot.messageRelated = budget.chatRoute ? messageRelatedNode(m.target) : false;
+    const item = { kind: m.type, target, added: [], removed: [], attribute: m.attributeName || null, messageRelated: snapshot.messageRelated, fastSummary: true };
     let related = !!target?.dsRelated;
     let owned = !!target?.dsOwned;
     let noOp = false;
@@ -2418,20 +2442,19 @@ function quotaGenerationMetadata(v){
       noOp = oldValue === newValue;
       pattern = `${nodeLabel(target)} text ${noOp ? 'same' : 'changed'}`;
     } else if (m.type === 'childList') {
-      const addedAll = [...m.addedNodes].filter(n => !isInspectorNoise(n) && !isLowValueHeadNode(n));
-      const removedAll = [...m.removedNodes].filter(n => !isInspectorNoise(n) && !isLowValueHeadNode(n));
+      const addedAll = [...m.addedNodes].filter(n => !fastSnapshot(n, budget)?.skip);
+      const removedAll = [...m.removedNodes].filter(n => !fastSnapshot(n, budget)?.skip);
       if (!addedAll.length && !removedAll.length) return null;
       item.addedCount = addedAll.length;
       item.removedCount = removedAll.length;
       // Only sample a few changed nodes in fast mode. Full child text/identity walking
       // is intentionally skipped because native /chats rerenders can deliver thousands
       // of records in one callback.
-      item.added = addedAll.slice(0, 3).map(n => describeNodeFast(n, budget));
-      item.removed = removedAll.slice(0, 3).map(n => describeNodeFast(n, budget));
-      for (const n of [...addedAll.slice(0, 3), ...removedAll.slice(0, 3)]) {
-        const qi = qolInfoFast(n, budget);
-        related ||= qi.related;
-        owned ||= qi.owned;
+      item.added = addedAll.slice(0, 3).map(n => fastDescription(n, budget));
+      item.removed = removedAll.slice(0, 3).map(n => fastDescription(n, budget));
+      for (const desc of [...item.added, ...item.removed]) {
+        related ||= !!desc?.dsRelated;
+        owned ||= !!desc?.dsOwned;
       }
       item.messageNodesAdded = addedAll.reduce((n, x) => n + fastCountMessageNodes(x, budget), 0);
       item.messageNodesRemoved = removedAll.reduce((n, x) => n + fastCountMessageNodes(x, budget), 0);
@@ -2480,10 +2503,15 @@ function quotaGenerationMetadata(v){
         // A single childList record can replace hundreds of children even when
         // there are fewer than 80 total records. Detect that cheaply and use
         // summary-only capture instead of deep subtree/text traversal.
-        const highFanout = mutations.some(m => m.type === 'childList' &&
-          ((m.addedNodes?.length || 0) + (m.removedNodes?.length || 0)) > 48);
+        let highFanout = false;
+        for (let i=0; i<Math.min(mutations.length, DOM_CALLBACK_MAX_RECORDS); i++) {
+          const m=mutations[i];
+          if (m.type === 'childList' && ((m.addedNodes?.length || 0) + (m.removedNodes?.length || 0)) > 48) { highFanout=true; break; }
+        }
         const useFastCapture = !!fastReason || highFanout || !highDetail || mutations.length > 80 || Date.now() < selfThrottleUntil;
-        const fastBudget = { messageDescendantScans: IS_MOBILE_LIGHTWEIGHT ? 2 : (highDetail ? 12 : 8), qolAncestorScans: IS_MOBILE_LIGHTWEIGHT ? 2 : (highDetail ? 16 : 6) };
+        const callbackReplyChecks = new Set();
+        const fastBudget = { snapshots: new WeakMap(), snapshotCount: 0, chatRoute: isNormalChatRoute() || isStoryRoute(), messageDescendantScans: IS_MOBILE_LIGHTWEIGHT ? 2 : (highDetail ? 12 : 8), qolAncestorScans: IS_MOBILE_LIGHTWEIGHT ? 2 : (highDetail ? 16 : 6) };
+        const detailCap = domDetailSampleCap();
         let formattingSwaps = 0;
         const maxRecords = Math.min(mutations.length, DOM_CALLBACK_MAX_RECORDS);
         const timeBudget = DOM_CALLBACK_BUDGET_MS + (highDetail && !IS_MOBILE_LIGHTWEIGHT ? 2 : 0);
@@ -2514,7 +2542,7 @@ function quotaGenerationMetadata(v){
           if (item.dsRelated) domStats.qolRelated++;
           if (item.dsOwned) domStats.qolOwned++;
           if (item.noOp) domStats.noOp++;
-          noteGenerationMessageDom(item, m);
+          noteGenerationMessageDom(item, m, callbackReplyChecks);
           domStats.messageNodesAdded += item.messageNodesAdded || 0;
           domStats.messageNodesRemoved += item.messageNodesRemoved || 0;
           bump(domStats.patterns, item.pattern);
@@ -2522,7 +2550,7 @@ function quotaGenerationMetadata(v){
           // Keep one representative example per unique mutation pattern. The aggregate
           // stats below still count every mutation, but repeated no-op writes no longer
           // balloon long captures by hundreds of MB.
-          if (domQueue.length < domDetailSampleCap() && !domSamplePatterns.has(item.pattern)) {
+          if (domQueue.length < detailCap && !domSamplePatterns.has(item.pattern)) {
             domSamplePatterns.add(item.pattern);
             domQueue.push(item);
           }
@@ -2536,7 +2564,7 @@ function quotaGenerationMetadata(v){
           domStats.formattingSwapsCoalesced += formattingSwaps;
           bump(domStats.patterns, pattern, formattingSwaps);
           bump(domStats.targets, 'span.leading-6.mb-[10px].last:mb-0', formattingSwaps);
-          if (domQueue.length < domDetailSampleCap() && !domSamplePatterns.has(pattern)) {
+          if (domQueue.length < detailCap && !domSamplePatterns.has(pattern)) {
             domSamplePatterns.add(pattern);
             domQueue.push({ kind:'childList', pattern, addedCount:1, removedCount:1,
               dsRelated:true, dsOwned:false, dsFeature:'native-format-dialogue-fix',
@@ -2594,6 +2622,8 @@ function quotaGenerationMetadata(v){
       totalMutations: domStats.totalMutations,
       researchStatusMutations: domStats.researchStatusMutations,
       formattingSwapsCoalesced: domStats.formattingSwapsCoalesced,
+      replyTextChecksCoalesced: domStats.replyTextChecksCoalesced,
+      fastSnapshotCacheHits: domStats.fastSnapshotCacheHits,
       mobileSkippedMutationRecords: domStats.mobileSkippedMutationRecords,
       budgetSkippedMutationRecords: domStats.budgetSkippedMutationRecords,
       budgetExceededCallbacks: domStats.budgetExceededCallbacks,
