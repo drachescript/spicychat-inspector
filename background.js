@@ -764,8 +764,8 @@ if(typeof module==='object'&&module.exports)module.exports=SCI_MAINTENANCE;
 
 // END GENERATED SCT BACKGROUND MODULES
 
-const RECEIVER_VERSION = '0.1.32';
-const RECEIVER_BUILD = 'sci-receiver-0.1.32-source-v1';
+const RECEIVER_VERSION = '0.1.33';
+const RECEIVER_BUILD = 'sci-receiver-0.1.33-source-v1';
 const DB_NAME = 'spicychat-inspector';
 const DB_VERSION = 3;
 const STORE = 'events';

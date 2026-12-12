@@ -1,3 +1,6 @@
+## 0.1.33
+- Synchronize the authorized manifest version with content, bridge, receiver, exporter and UI version stamps. Preserve historical producer stamps and existing diagnostic behavior.
+
 ## 0.1.32
 - Reduce mutation-observer repeated same-callback DOM lookups and exact reply text/layout checks; expose reuse counters, retain existing capture budgets and generation final-marker safeguards. No new observer or polling.
 - Use bounded IndexedDB index record batches when the API is available, with tied-key cursor draining and a legacy cursor fallback in the same readonly transaction; reuse the existing full summary version diagnostics. Preserve event order, retention and privacy sanitization.
