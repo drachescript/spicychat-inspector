@@ -91,3 +91,52 @@
   function pageSummary(doc){if(doc?.format!=='dsq-research-local-observation-page-v1'||!collections.includes(doc.collection)||integer(doc.page,100000)===null||integer(doc.capturedThrough,8640000000000000)===null||!Array.isArray(doc.rows)||doc.rows.length>500)throw Error('Invalid observation page.');return {collection:doc.collection,page:doc.page,capturedThrough:doc.capturedThrough,rows:doc.rows.length};}
   root.SCIGenerationResearch=Object.freeze({mounted,project,counters,storage,report,coverage,pageSummary});
 })(globalThis);
+
+/* QoL protocol-v2 route evidence. Shared by receipt and report; no DOM reads,
+ * storage, requests, or timers. Only fixed route/step labels and numeric data. */
+(function(root){
+  'use strict';
+  const own=(o,k)=>Object.prototype.hasOwnProperty.call(o||{},k);
+  const obj=x=>x&&typeof x==='object'&&!Array.isArray(x);
+  const num=x=>typeof x==='number'&&Number.isFinite(x)&&x>=0&&x<=1e12?x:null;
+  const int=x=>Number.isSafeInteger(x)&&x>=0&&x<=1e9?x:null;
+  const routes=new Set(['home','chat','chats','creator','chatbot','discover','favorites','personas','lorebooks','rulebooks','my-chatbots','my-lorebooks','my-rulebooks','create','account','other','favorite-bots','recommendations','lorebook','lorebook-editor','rulebook','rulebook-editor']);
+  // Static feature labels from the measured QoL runtime; unknown labels are
+  // counted but not exported, since arbitrary keys can contain private text.
+  const steps=new Set(['accessibility','performance mode','chat width','chat top bar','chat UI','mobile chat layout','composer','chat tags','chat backgrounds','chat backgrounds refresh','card hiding','card hiding settled','card collection','card normalization','card normalization yield wait','card filtering','card filtering yield wait','card block buttons','creator favorite buttons','premium cleanup','sidebar','top bar','bot archive profile capture','archive chat freshness storage read awaited wall','archive chat existing character lookup awaited wall','archive chat storage read awaited wall','archive chat storage write awaited wall','archive profile storage write awaited wall','archive chat refresh','message options','failed message helper','auto images','persona page','personas','persona editor capture','tag template button','message removal draft guard','saved chat actions cleanup','critical pass','critical full pass','slow pass','message lane','pagination tools','animation controls','card hide safety recovery','mark current chat opened','Android app controls','notifications','advert banners','model selector','OOC','chat export','listing refill','bot name expander','public lorebook blocking/history','my creations backup']);
+  function routeScope(raw,group,onReject){
+    const reject=reason=>{if(typeof onReject==='function')onReject(reason);return null;};
+    if(!obj(raw))return reject('scope-unavailable');
+    if(raw.schema!==1)return reject('unsupported-schema');
+    if(int(raw.reset)===null||num(raw.documentAgeMs)===null)return reject('invalid-reset-or-age');
+    if(!Array.isArray(raw.visits)||raw.visits.length<1||raw.visits.length>12)return reject('invalid-visit-array');
+    let doc=int(raw.documentGroup);
+    if(doc===null&&typeof group==='function'&&typeof raw.document==='string'&&raw.document.length>0&&raw.document.length<=160)doc=int(group(raw.document));
+    if(doc===null||doc===0)return reject('document-group-unavailable');
+    const visits=[];let last=0;
+    for(const v of raw.visits){
+      if(!obj(v)||int(v.visit)===null||v.visit<=last)return reject('invalid-visit-sequence');
+      if(!routes.has(v.route))return reject('unknown-route-family');
+      if(num(v.elapsedMs)===null||v.elapsedMs>raw.documentAgeMs+2)return reject('invalid-visit-duration');
+      last=v.visit;const out={visit:v.visit,route:v.route==='favorite-bots'?'favorites':v.route==='lorebook'?'lorebook-editor':v.route==='rulebook'?'rulebook-editor':v.route,elapsedMs:v.elapsedMs};
+      for(const k of ['count','overlap','syncOverlap','inputCount'])if(own(v,k)){const x=int(v[k]);if(x===null)return reject('invalid-visit-counter');out[k]=x;}
+      for(const k of ['totalMs','maxMs','worstInputMs'])if(own(v,k)){const x=num(v[k]);if(x===null)return reject('invalid-visit-counter');out[k]=x;}
+      if(out.count!==undefined&&(out.overlap>out.count||out.syncOverlap>out.count)||out.overlap!==undefined&&out.syncOverlap>out.overlap||out.totalMs!==undefined&&out.maxMs>out.totalMs)return reject('inconsistent-visit-counters');
+      // The current producer sanitizer can omit the nested steps object. Keep
+      // that distinct from a valid measured empty object, not zero work.
+      if(obj(v.steps)){
+        out.steps={};let omitted=int(v.omittedStepLabels)??0;const entries=Object.entries(v.steps);
+        for(const [k,x] of entries.slice(0,128)){
+          if(!steps.has(k)||!obj(x)||int(x.calls)===null||num(x.totalWallMs)===null||num(x.maxWallMs)===null||x.maxWallMs>x.totalWallMs+0.1){omitted++;continue;}
+          out.steps[k]={calls:x.calls,totalWallMs:x.totalWallMs,maxWallMs:x.maxWallMs};
+        }
+        out.omittedStepLabels=omitted+Math.max(0,entries.length-128);
+      }
+      visits.push(out);
+    }
+    return {schema:1,documentGroup:doc,documentAgeMs:raw.documentAgeMs,reset:raw.reset,visits};
+  }
+  const rejectionReasons=new Set(['scope-unavailable','unsupported-schema','invalid-reset-or-age','invalid-visit-array','document-group-unavailable','invalid-visit-sequence','unknown-route-family','invalid-visit-duration','invalid-visit-counter','inconsistent-visit-counters','unavailable-before-report','conflicting-projection']);
+  const rejectionReason=v=>rejectionReasons.has(v)?v:null;
+  root.SCIQolScope=Object.freeze({routeScope,rejectionReason});
+})(globalThis);

@@ -43,11 +43,15 @@ const SCI_REPORT = (() => {
     return {sampledBatches:rows.filter(e=>count(e.stats?.replyTextChecksCoalesced)!==null||count(e.stats?.fastSnapshotCacheHits)!==null).length,replyTextChecksCoalesced:sum(rows,e=>count(e.stats?.replyTextChecksCoalesced)),fastSnapshotCacheHits:sum(rows,e=>count(e.stats?.fastSnapshotCacheHits)),note:'Callback-local lookup reuse counts only; legacy samples stay unavailable. No inference of saved CPU time.'};
   }
   function selfPerformance(events,health={}){
-    const latest=new Map(),samples=[];let unscoped=0;
-    for(const e of events){if(e.type!=='performance'||e.subtype!=='page-pressure')continue;const p=selfSample(e.inspectorSelfSample);if(!p)continue;samples.push(p);if(!e.pageId||p.captureEpoch==null){unscoped++;continue;}const key=JSON.stringify([e.tabId??null,e.pageId]);const old=latest.get(key);if(!old||n(e.ts)!==null&&e.ts>=old.ts)latest.set(key,{ts:n(e.ts)??0,p});}
-    const rows=[...latest.values()].map(x=>x.p);
+    const latest=new Map(),samples=[],lastLife=new Map(),lastStartByTab=new Map(),firstSeen=new Map();let unscoped=0;
+    for(const e of events){const k=scopeKey(e);if(!k||!validTime(e.ts))continue;if(e.type==='lifecycle'&&e.subtype==='page-start'||e.type==='performance'&&e.subtype==='page-pressure')firstSeen.set(k,Math.min(firstSeen.get(k)??e.ts,e.ts));if(e.type!=='lifecycle')continue;if(e.subtype==='page-start'){const prev=lastStartByTab.get(e.tabId);if(!prev||e.ts>prev.ts)lastStartByTab.set(e.tabId,{ts:e.ts,key:k});}if(['page-hide','page-show','page-resume'].includes(e.subtype)){const prev=lastLife.get(k);if(!prev||e.ts>=prev.ts)lastLife.set(k,{ts:e.ts,kind:e.subtype,persisted:e.persisted});}}
+    for(const e of events){if(e.type!=='performance'||e.subtype!=='page-pressure')continue;const p=selfSample(e.inspectorSelfSample);if(!p)continue;samples.push(p);if(!e.pageId||p.captureEpoch==null){unscoped++;continue;}const key=JSON.stringify([e.tabId??null,e.pageId]);const old=latest.get(key);if(!old||n(e.ts)!==null&&e.ts>=old.ts)latest.set(key,{ts:n(e.ts)??0,p,tabId:e.tabId});}
+    const rows=[...latest.values()].map(x=>x.p),pendingByLastEvidence={},pendingDocumentAges=[];let missingPendingSamples=0,positivePendingDocuments=0;
+    for(const [key,x] of latest){const pending=count(x.p.deliveryPending);if(pending===null){missingPendingSamples++;continue;}if(!pending)continue;positivePendingDocuments++;const l=lastLife.get(key),next=lastStartByTab.get(x.tabId);const cohort=l?.ts>=x.ts&&l.kind==='page-hide'&&l.persisted===false?'departed-after-sample':next?.key!==key&&next?.ts>x.ts?'later-document-start-observed':l?.ts>=x.ts&&l.kind==='page-hide'&&l.persisted===true?'bfcache-hide-observed':'no-later-departure-observed';const a=pendingByLastEvidence[cohort]||{documents:0,pending:0};a.documents++;a.pending+=pending;pendingByLastEvidence[cohort]=a;const first=firstSeen.get(key);if(first!=null&&x.ts>=first)pendingDocumentAges.push(x.ts-first);}
+    pendingDocumentAges.sort((a,b)=>a-b);
+    const pendingCoverage={positivePendingDocuments,missingPendingSamples,byLastEvidence:pendingByLastEvidence,observedSpanSamples:pendingDocumentAges.length,medianObservedSpanMs:pendingDocumentAges.length?pendingDocumentAges[Math.floor(pendingDocumentAges.length/2)]:null,note:'Last sampled counters, not current queue state; later departure or document start is not proof of delivery loss. Observed span begins at earliest retained page-start or pressure sample; it is a lower bound on document lifetime.'};
     const calls=sum(samples,x=>x.sampledEmitCalls),ms=sum(samples,x=>x.sampledEmitWallMs);
-    return {pressureSamples:samples.length,sampledEmitCalls:calls,sampledEmitWallMs:ms,meanSampledEmitWallMs:calls>0&&ms!==null?ms/calls:null,maxSampledEmitWallMs:max(samples,x=>x.maxSampledEmitWallMs),latestDeliveryScopes:rows.length,unscopedDeliverySamples:unscoped,deliverySubmitted:sum(rows,x=>x.deliverySubmitted),deliveryStored:sum(rows,x=>x.deliveryStored),deliveryNotStored:sum(rows,x=>x.deliveryNotStored),deliveryUnconfirmed:sum(rows,x=>x.deliveryUnconfirmed),deliveryPending:sum(rows,x=>x.deliveryPending),peakQueueDepth:max(samples,x=>x.queueDepth),observerCallbacks:n(health.observerCallbacks),observerWallMs:n(health.inspectorObserverWallMs),observerMeasuredMs:n(health.inspectorObserverMs),observerContaminatedWallMs:n(health.observerTimingContaminatedWallMs),flushMs:n(health.inspectorFlushMs),observerOptimization:health.observerOptimization??observerOptimization(events),note:'One in 32 eligible emit calls is timed; sample intervals are non-overlapping within a capture epoch. Wall time includes synchronous queue/dispatch work, not CPU or async storage. Delivery counters are cumulative per document lifetime; only the latest snapshot per document is used. Pending is not failed. Not an estimate of total Inspector overhead.'};
+    return {pressureSamples:samples.length,sampledEmitCalls:calls,sampledEmitWallMs:ms,meanSampledEmitWallMs:calls>0&&ms!==null?ms/calls:null,maxSampledEmitWallMs:max(samples,x=>x.maxSampledEmitWallMs),latestDeliveryScopes:rows.length,unscopedDeliverySamples:unscoped,deliverySubmitted:sum(rows,x=>x.deliverySubmitted),deliveryStored:sum(rows,x=>x.deliveryStored),deliveryNotStored:sum(rows,x=>x.deliveryNotStored),deliveryUnconfirmed:sum(rows,x=>x.deliveryUnconfirmed),deliveryPending:sum(rows,x=>x.deliveryPending),peakQueueDepth:max(samples,x=>x.queueDepth),pendingCoverage,observerCallbacks:n(health.observerCallbacks),observerWallMs:n(health.inspectorObserverWallMs),observerMeasuredMs:n(health.inspectorObserverMs),observerContaminatedWallMs:n(health.observerTimingContaminatedWallMs),flushMs:n(health.inspectorFlushMs),observerOptimization:health.observerOptimization??observerOptimization(events),note:'One in 32 eligible emit calls is timed; sample intervals are non-overlapping within a capture epoch. Wall time includes synchronous queue/dispatch work, not CPU or async storage. Delivery counters are cumulative per document lifetime; only the latest snapshot per document is used. Pending is not failed. Not an estimate of total Inspector overhead.'};
   }
   function comparison(meta){
     if(!meta||meta.extension!=='SpicyChat Inspector'||!meta.fullCaptureVersions?.summary)throw Error('Unsupported Inspector export: full retained summary required.');
@@ -266,6 +270,12 @@ const SCI_REPORT = (() => {
     return {state:'valid',timingKind:'wall-minus-explicit-yield-not-cpu',activeMs:round10(active[0]),yieldMs:round10(yielded[0])};
   }
   const strictTrace=e=>{const d=scopeKey(e);return d&&e.traceProtocol==='dragon-spicychat-qol-diagnostics-v2'&&count(e.qolTraceGroup)!==null&&count(e.traceSeq)>0&&validTime(e.sourceTs)?JSON.stringify([d,e.qolTraceGroup]):null;};
+  function cancelReasonSample(e){
+    if(e?.type!=='qol'||e.feature!=='card-filtering'||e.operation!=='hide-cards'||e.subtype!=='operation-end')return null;
+    const valid=v=>['none','foreground-changed','disabled','route-changed','filter-revision-changed'].includes(v)?v:null;
+    if(Object.hasOwn(e,'qolCancelReasonEvidence'))return valid(e.qolCancelReasonEvidence);
+    const values=[e.meta?.cancelReason,e.payload?.meta?.cancelReason,e.payload?.result?.meta?.cancelReason].filter(v=>v!==undefined);return values.length&&values.every(v=>v===values[0])?valid(values[0]):null;
+  }
   const listingKind=e=>e.feature==='card-filtering'&&e.operation==='hide-cards'?'hide-cards':e.feature==='later-buttons'&&e.operation==='reconcile-listing'?'reconcile-listing':e.feature==='runtime-step'&&e.operation==='card hiding'?'card-hiding-dispatch':e.feature==='runtime-step'&&e.operation==='card hiding settled'?'card-hiding-settled':e.feature==='favorites'&&e.operation==='scan-native-favorites-pages'?'favorites-membership-scan':null;
   const routeGroup=e=>{try{const u=new URL(e.pageUrl||e.url);if(u.protocol!=='https:'||!['spicychat.ai','www.spicychat.ai'].includes(u.hostname))return 'other-or-unknown';const p=u.pathname.replace(/^\/[a-z]{2}(?=\/)/,'').replace(/\/$/,'');return p==='/favorite-bots'?'favorites':p==='/chats'?'chat-list':p==='/discover'?'discovery':p===''?'home':'other-or-unknown';}catch(_){return 'other-or-unknown';}};
   const low=(a,t,get)=>{let l=0,r=a.length;while(l<r){const m=(l+r)>>>1;if(get(a[m])<t)l=m+1;else r=m;}return l;};
@@ -281,7 +291,7 @@ const SCI_REPORT = (() => {
       const stream=strictTrace(e),d=scopeKey(e);if(!stream||!d){unscopedRows++;continue;}
       const p=e.payload||{},r={stream,d,route:routeGroup(e),kind: isStorage?'storage':kind,subtype:e.subtype,t:e.sourceTs,seq:e.traceSeq};
       if(isStorage){Object.assign(r,{action:e.operation,phase:p.phase==='browser-callback-wait'?'browser-callback-wait':'other',forwarded:storageForwardingScope(e),ok:typeof p.ok==='boolean'?p.ok:null,bytes:count(e.approxBytes??p.approxBytes),duration:validDuration(e.durationMs??p.durationMs)?e.durationMs??p.durationMs:null});}
-      else {Object.assign(r,{id:typeof e.operationId==='string'&&e.operationId.length<=128&&e.operationId&&!/^\[.*\]$/.test(e.operationId)?e.operationId:null,outcome:outcomeClass(e.outcome??p.outcome),duration:validDuration(e.durationMs??p.durationMs)?e.durationMs??p.durationMs:null,yield:yieldEvidence(e),reportedErrors:count((e.counts??p.counts)?.errors)});}
+      else {Object.assign(r,{id:typeof e.operationId==='string'&&e.operationId.length<=128&&e.operationId&&!/^\[.*\]$/.test(e.operationId)?e.operationId:null,outcome:outcomeClass(e.outcome??p.outcome),duration:validDuration(e.durationMs??p.durationMs)?e.durationMs??p.durationMs:null,yield:yieldEvidence(e),reportedErrors:count((e.counts??p.counts)?.errors),cancelReason:cancelReasonSample(e)});}
       const key=JSON.stringify([stream,r.seq]), sig=JSON.stringify(r),old=traces.get(key);
       if(!old)traces.set(key,{r,sig,rows:1,conflict:false});else{old.rows++;if(old.sig!==sig)old.conflict=true;}
     }
@@ -297,13 +307,13 @@ const SCI_REPORT = (() => {
       const k=JSON.stringify([r.stream,r.id]);let g=ops.get(k);if(!g){g={starts:[],ends:[]};ops.set(k,g);}g[r.subtype==='operation-start'?'starts':'ends'].push(r);
     }
     const ends=[],spans=[],yieldStats={validSamples:0,invalidSamples:0,missingSamples:0,reportedActiveSumMs:null,explicitYieldSumMs:null,maxActiveMs:null,maxYieldMs:null,slowestWall: null},outcomes={completed:0,cancelled:0,error:0,skipped:0,unknown:0};
-    let unmatchedStarts=0,unmatchedEnds=0,reportedErrorCountSamples=0,positiveErrorCountEnds=0;
+    const cancelReasons={};let unmatchedStarts=0,unmatchedEnds=0,reportedErrorCountSamples=0,positiveErrorCountEnds=0;
     for(const g of ops.values()){
       if(g.starts.length>1||g.ends.length>1){ambiguousOperations++;continue;}
       const s=g.starts[0],e=g.ends[0];if(!e){unmatchedStarts++;continue;}if(s&&(s.kind!==e.kind||s.route!==e.route||s.t>e.t||s.seq>=e.seq)){ambiguousOperations++;continue;}
       if(!s)unmatchedEnds++;
       ends.push(e);if(e.kind==='hide-cards'){
-        const row=routes[e.route];row.cardEnds++;outcomes[e.outcome]++;row[e.outcome==='completed'?'cardCompleted':e.outcome==='cancelled'?'cardCancelled':e.outcome==='error'?'cardErrors':'cardOther']++;
+        const row=routes[e.route];row.cardEnds++;outcomes[e.outcome]++;if(e.outcome==='cancelled'){const reason=e.cancelReason??'unknown';cancelReasons[reason]=(cancelReasons[reason]||0)+1;}row[e.outcome==='completed'?'cardCompleted':e.outcome==='cancelled'?'cardCancelled':e.outcome==='error'?'cardErrors':'cardOther']++;
         if(e.reportedErrors!==null){reportedErrorCountSamples++;if(e.reportedErrors>0)positiveErrorCountEnds++;}
         const y=e.yield;if(!y)yieldStats.missingSamples++;else if(y.state!=='valid')yieldStats.invalidSamples++;else{
           yieldStats.validSamples++;yieldStats.reportedActiveSumMs=(yieldStats.reportedActiveSumMs??0)+y.activeMs;yieldStats.explicitYieldSumMs=(yieldStats.explicitYieldSumMs??0)+y.yieldMs;
@@ -328,7 +338,7 @@ const SCI_REPORT = (() => {
     for(const [k,a] of byStream){a.sort((a,b)=>a.t-b.t);let min=Infinity;for(let i=a.length-1;i>=0;i--){min=Math.min(min,a[i].t-a[i].duration);a[i].minStart=min;}}
     for(const e of spans){if(e.kind==='favorites-membership-scan')continue;if(e.route==='other-or-unknown'){correlations.routeUnavailableListingSpans++;continue;}correlations.eligiblePairedListingSpans++;const a=byStream.get(JSON.stringify([e.stream,e.route]))||[];const i=low(a,e.start,x=>x.t),j=low(a,e.start-2000,x=>x.t);let strict=i;while(strict<a.length&&a[strict].t===e.start)strict++;const overlap=strict<a.length&&a[strict].minStart<e.t;const after=j<i||i<a.length&&a[i].t===e.start;if(overlap)correlations.spansOverlappingWriteCallback++;if(after)correlations.spansStartingWithinWindowAfterWrite++;if(overlap||after)correlations.spansWithEither++;}
     const topDocuments=[...docs.values()].filter(d=>d.storage.length||d.operations.length).map(d=>({documentOrdinal:d.ordinal,favoritesStorageRows:d.storage.length,favoritesWrites:d.storage.filter(x=>x.action==='write').length,approxWriteBytes:sum(d.storage.filter(x=>x.action==='write'),x=>x.bytes),pairedListingSpans:d.operations.filter(x=>x.kind!=='favorites-membership-scan').length,pairedCancelledCardSpans:d.operations.filter(x=>x.kind==='hide-cards'&&x.outcome==='cancelled').length})).sort((a,b)=>(b.approxWriteBytes??0)-(a.approxWriteBytes??0)||b.pairedCancelledCardSpans-a.pairedCancelledCardSpans||a.documentOrdinal-b.documentOrdinal).slice(0,20);
-    return {schemaVersion:1,coverage:{candidateRows,unscopedRows,duplicateRows,conflictingRows,ambiguousOperations,invalidOperationIntervals,unmatchedStarts,unmatchedEnds,exactPairedSpans:spans.length},routes,cardFiltering:{outcomes,reportedErrorCountSamples,positiveErrorCountEnds,yieldTiming:yieldStats,restarts},storageListingCorrelation:correlations,topDocuments,note:'Retained explicit v2 events only; summary aggregates excluded. Approximate payload bytes are not disk writes; callback wall time and active-minus-yield are not CPU. Start/end pairs require same tab, document, trace group, operation ID and compatible timestamps. Forwarding document is not storage executor. Restart and storage overlaps require a recognized listing route and are temporal candidates, not causes; nested spans may overlap. Missing or conflicting evidence is excluded, not treated as zero.'};
+    return {schemaVersion:1,coverage:{candidateRows,unscopedRows,duplicateRows,conflictingRows,ambiguousOperations,invalidOperationIntervals,unmatchedStarts,unmatchedEnds,exactPairedSpans:spans.length},routes,cardFiltering:{outcomes,cancelReasons,reportedErrorCountSamples,positiveErrorCountEnds,yieldTiming:yieldStats,restarts},storageListingCorrelation:correlations,topDocuments,note:'Retained explicit v2 events only; summary aggregates excluded. Approximate payload bytes are not disk writes; callback wall time and active-minus-yield are not CPU. Start/end pairs require same tab, document, trace group, operation ID and compatible timestamps. Forwarding document is not storage executor. Restart and storage overlaps require a recognized listing route and are temporal candidates, not causes; nested spans may overlap. Missing or conflicting evidence is excluded, not treated as zero.'};
   }
 
   const lifecycleCounterKeys=['hiddenSkips','optionalHiddenModuleDeferrals','optionalHydrationModuleDeferrals','optionalStartupBatchGrants','optionalStartupBatchBypasses','optionalStartupWaitMs','optionalStartupRecencyWaitMs','researchSlowDeferrals','researchSlowWaitMs',...adaptiveCounterKeys];
@@ -354,7 +364,7 @@ const SCI_REPORT = (() => {
       for(const k of lifecycleCounterKeys){const a=[src?.[k],compact?.[k]].filter(x=>x!==undefined);if(a.length&&a.every(v=>k.endsWith('Ms')?n(v)!==null&&v<=Number.MAX_SAFE_INTEGER:count(v)!==null)&&a.every(v=>v===a[0]))values[k]=a[0];}
       if(Object.keys(values).length)out.counters=values;
       const phase=[src?.adaptiveLifecyclePhase,p.lifecycleEvidence?.adaptiveLifecyclePhase].filter(x=>x!==undefined);if(phase.length&&phase.every(x=>Number.isSafeInteger(x)&&x>=0&&x<=255&&x===phase[0]))out.adaptiveLifecyclePhase=phase[0];
-      const names=[src?.adaptiveLifecyclePhaseName,p.lifecycleEvidence?.adaptiveLifecyclePhaseName].filter(x=>x!==undefined);if(names.length&&names.every(x=>["foreground","background","idle","deep-sleep","protected","disabled"].includes(x)&&x===names[0]))out.adaptiveLifecyclePhaseName=names[0];
+      const names=[src?.adaptiveLifecyclePhaseName,p.lifecycleEvidence?.adaptiveLifecyclePhaseName].filter(x=>x!==undefined);if(names.length&&names.every(x=>["foreground","background","idle","deep-sleep","protected","disabled","exempt","off/exempt","off-or-exempt","suspended"].includes(x)&&x===names[0]))out.adaptiveLifecyclePhaseName=names[0];
       const env=p.environment,prior=p.lifecycleEvidence?.environment,envOut={};
       for(const [k,ok] of [['visibilityState',v=>['visible','hidden'].includes(v)],['focused',v=>typeof v==='boolean']]){const a=[env?.[k],prior?.[k]].filter(x=>x!==undefined);if(a.length&&a.every(ok)&&a.every(v=>v===a[0]))envOut[k]=a[0];}
       if(Object.keys(envOut).length)out.environment=envOut;
@@ -443,8 +453,8 @@ const SCI_REPORT = (() => {
   // Numeric codes have no global mapping contract; support snapshot code 2
   // was described as background, not a complete mapping of all releases.
   function lifecyclePhaseCoverage(events){
-    const groups=new Map(),resolve=qolVersionContext(events).resolve;for(const e of events){if(e.type!=='qol'||e.subtype!=='metrics')continue;const x=lifecycleSample(e),k=scopeKey(e);if(!k||x?.adaptiveLifecyclePhase===undefined)continue;const {version:v,basis}=resolve(e),code=x.adaptiveLifecyclePhase,name=x.adaptiveLifecyclePhaseName??null,key=JSON.stringify([v,basis,code,name]);const g=groups.get(key)||{version:v,versionBasis:basis,code,explicitName:name,samples:0,docs:new Set()};g.samples++;g.docs.add(k);groups.set(key,g);}
-    return {groups:[...groups.values()].map(({docs,...g})=>({...g,documents:docs.size})).sort((a,b)=>String(a.version).localeCompare(String(b.version))||a.code-b.code||String(a.explicitName).localeCompare(String(b.explicitName))||a.versionBasis.localeCompare(b.versionBasis)),note:'Explicit version or earlier single-version document context (separate basis). Explicit producer phase names only. Numeric codes without a supplied name stay unmapped; external support text is not silently joined to individual recording samples.'};
+    const groups=new Map(),resolve=qolVersionContext(events).resolve;for(const e of events){if(e.type!=='qol'||e.subtype!=='metrics')continue;const x=lifecycleSample(e),k=scopeKey(e);if(!k||x?.adaptiveLifecyclePhase===undefined)continue;const {version:v,basis}=resolve(e),code=x.adaptiveLifecyclePhase,name=x.adaptiveLifecyclePhaseName??null,key=JSON.stringify([v,basis,code,name]);const mapped=v==='0.3.23'?['off-or-exempt','foreground','background','idle','deep-sleep'][code]??null:null;const g=groups.get(key)||{version:v,versionBasis:basis,code,explicitName:name,...(mapped?{sourceMappedName:mapped,mappingConflict:!!name&&name!==mapped&&!(code===0&&['off/exempt','disabled','exempt','protected'].includes(name))}:{}),samples:0,docs:new Set()};g.samples++;g.docs.add(k);groups.set(key,g);}
+    return {groups:[...groups.values()].map(({docs,...g})=>({...g,documents:docs.size})).sort((a,b)=>String(a.version).localeCompare(String(b.version))||a.code-b.code||String(a.explicitName).localeCompare(String(b.explicitName))||a.versionBasis.localeCompare(b.versionBasis)),note:'Explicit version or earlier single-version document context (separate basis). Explicit producer names and separately labeled source mapping for QoL 0.3.23 only. Code 0 is ambiguous off/exempt, not a suspension or failure. Unknown versions remain unmapped; external support text is not joined to individual samples.'};
   }
 
   function multiTabEvidence(events){
@@ -554,9 +564,115 @@ const SCI_REPORT = (() => {
     return {resolve,report:{schemaVersion:1,relevantRows:rows.length,unscopedRows,directRows,scopedDocuments:docs.size,documentCoverage,attribution,versionCohorts:[...versions.values()].sort((a,b)=>a.version.localeCompare(b.version)),note:'QoL, page-start, DOM mutation, Long Task and Long Animation Frame rows only. Explicit version fields are separate from single-version document context; context requires earlier or simultaneous version evidence and no contradictory retained version. Unknown rows stay unknown. Does not prove current extension installation, continuous runtime presence, or comparable performance workloads.'}};
   }
 
+  // QoL 0.3.23 compatibility: separate cumulative producer snapshots from
+  // observed browser events. Report missing, duplicate and conflicting rows.
+  const syncOverlapKeys=['longTasksWithQolMeasuredSyncOverlap','longTasksWithQolWallOnlyOverlap'];
+  const ledgerKeys=['generationMetadataSubmitted','generationMetadataRetained','generationMetadataLedgerCandidates','generationMetadataLedgerAdded','generationMetadataLedgerUpdated','generationMetadataLedgerSaved','generationMetadataLedgerFailures','generationMetadataTerminalFailures','generationMetadataWriteAttempts','generationMetadataSaveFailures'];
+  const syncNum=v=>typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=1e12?v:null;
+  const syncCount=v=>Number.isSafeInteger(v)&&v>=0&&v<=1e12?v:null;
+  const own=(o,k)=>Object.prototype.hasOwnProperty.call(o||{},k);
+  const unavailable=v=>v==null||v==='[REDACTED]'||v==='[MAX_DEPTH]'||v?.redacted===true||v?.changed===true;
+  const readAgreed=(sources,key,validate)=>{const a=sources.filter(s=>own(s,key)).map(s=>s[key]).filter(x=>!unavailable(x));return a.length&&a.every(x=>validate(x)&&x===a[0])?a[0]:undefined;};
+  function syncMetricSample(e){
+    if(e?.type!=='qol'||e.subtype!=='metrics')return null;
+    const projected=own(e,'qolSyncMetricEvidence'),p=projected?{}:e.payload||{},prior=projected?(e.qolSyncMetricEvidence||{}):(p.qolSyncMetrics||{}),out={};
+    if(own(p,'routePerformanceScope')||own(prior,'routePerformanceScope')){
+      const inputs=[p,prior].filter(x=>own(x,'routePerformanceScope')),reasons=[];
+      const vals=inputs.map(x=>SCIQolScope.routeScope(x.routePerformanceScope,undefined,r=>reasons.push(x.routePerformanceScope===null?(SCIQolScope.rejectionReason(x.routePerformanceRejection)||'unavailable-before-report'):r)));
+      out.routePerformanceScope=vals.every(x=>x&&JSON.stringify(x)===JSON.stringify(vals[0]))?vals[0]:null;
+      if(!out.routePerformanceScope)out.routePerformanceRejection=reasons.length&&reasons.every(r=>r===reasons[0])&&vals.every(x=>!x)?reasons[0]:'conflicting-projection';
+    }
+    for(const [name,keys,source] of [['overlap',syncOverlapKeys,p.counters?.scheduler],['ledger',ledgerKeys,p.counters?.storage]]){
+      const values={};for(const k of keys){const v=readAgreed([source,prior[name]],k,x=>syncCount(x)!==null);if(v!==undefined)values[k]=v;}
+      if(Object.keys(values).length)out[name]=values;
+    }
+    return Object.keys(out).length?out:null;
+  }
+  function currentRouteFamily(e){
+    try{const u=new URL(e.pageUrl||e.url);if(!['spicychat.ai','www.spicychat.ai'].includes(u.hostname))return 'unknown';const path=u.pathname.replace(/^\/[a-z]{2}(?:-[a-z]{2})?(?=\/)/i,'');if(/^\/lorebook\/edit\//.test(path))return 'lorebook-editor';if(/^\/rulebook\/edit\//.test(path))return 'rulebook-editor';if(/^\/chat\//.test(path))return 'chat';if(/^\/chats(?:\/|$)/.test(path))return 'chats';if(/^\/favorite-bots(?:\/|$)/.test(path))return 'favorites';if(/^\/my-creations\/lorebooks(?:\/|$)/.test(path))return 'my-lorebooks';return 'other';}catch{return 'unknown';}
+  }
+  function routePerformance(events){
+    const groups=new Map(),resolve=qolVersionContext(events).resolve;let observed=0,invalid=0,unscoped=0,duplicateSnapshots=0,omittedVisitRows=0,visitBudget=0,signatureBudget=0;const invalidReasons={},invalidCurrentRoutes={},currentRouteSamples={};
+    for(const e of events){const sample=syncMetricSample(e);if(!sample||!own(sample,'routePerformanceScope'))continue;observed++;const current=currentRouteFamily(e);currentRouteSamples[current]=(currentRouteSamples[current]||0)+1;
+      const p=sample.routePerformanceScope,k=scopeKey(e);if(!p){invalid++;const reason=sample.routePerformanceRejection||'unavailable-before-report';invalidReasons[reason]=(invalidReasons[reason]||0)+1;const route=currentRouteFamily(e);invalidCurrentRoutes[route]=(invalidCurrentRoutes[route]||0)+1;continue;}if(!k||!validTime(e.ts)){unscoped++;continue;}
+      const v=resolve(e),key=JSON.stringify([k,p.documentGroup,p.reset]);let g=groups.get(key);
+      if(!g){if(groups.size>=10000){omittedVisitRows+=p.visits.length;continue;}g={version:v.version,versionSet:new Set(),unknownVersion:false,visits:new Map(),snapshotSignatures:new Set(),maxAge:0};groups.set(key,g);}
+      if(v.version)g.versionSet.add(v.version);else g.unknownVersion=true;
+      const sig=JSON.stringify(p);if(g.snapshotSignatures.has(sig)){duplicateSnapshots++;continue;}if(g.snapshotSignatures.size<64&&signatureBudget<10000){g.snapshotSignatures.add(sig);signatureBudget++;}
+      g.maxAge=Math.max(g.maxAge,p.documentAgeMs);
+      for(const r of p.visits){let h=g.visits.get(r.visit);if(!h){if(g.visits.size>=4096||visitBudget>=20000){omittedVisitRows++;continue;}h={rows:0,latest:null,age:-1,conflict:false};g.visits.set(r.visit,h);visitBudget++;}h.rows++;
+        const old=h.latest;if(old){if(old.route!==r.route){h.conflict=true;continue;}
+          const earlier=p.documentAgeMs<h.age?r:old,later=p.documentAgeMs<h.age?old:r;
+          const monotone=['elapsedMs','count','totalMs','maxMs','overlap','syncOverlap','inputCount','worstInputMs'];
+          if(monotone.some(f=>earlier[f]!==undefined&&later[f]!==undefined&&later[f]+0.1<earlier[f])||p.documentAgeMs===h.age&&JSON.stringify(old)!==JSON.stringify(r)){h.conflict=true;continue;}
+          if(earlier.steps&&later.steps&&Object.entries(earlier.steps).some(([f,x])=>later.steps[f]&&['calls','totalWallMs','maxWallMs'].some(k=>later.steps[f][k]+0.1<x[k]))){h.conflict=true;continue;}
+        }
+        if(!old||p.documentAgeMs>h.age){h.latest=r;h.age=p.documentAgeMs;}
+      }
+    }
+    let accepted=0,conflicting=0,stepsUnavailable=0;const routes=new Map(),detail=[];
+    for(const g of groups.values())for(const h of g.visits.values()){g.version=g.versionSet.size===1&&!g.unknownVersion?[...g.versionSet][0]:null;if(g.versionSet.size>1||h.conflict||!h.latest){conflicting++;continue;}const r=h.latest;accepted++;if(!r.steps)stepsUnavailable++;
+      const key=JSON.stringify([g.version,r.route]),a=routes.get(key)||{version:g.version,route:r.route,visits:0,elapsedMs:0,counts:{},steps:{},stepsAvailableVisits:0,omittedStepLabels:0};a.visits++;a.elapsedMs+=r.elapsedMs;
+      for(const f of ['count','totalMs','maxMs','overlap','syncOverlap','inputCount','worstInputMs'])if(r[f]!==undefined){const m=a.counts[f]||{samples:0,value:0};m.samples++;m.value=['maxMs','worstInputMs'].includes(f)?Math.max(m.value,r[f]):m.value+r[f];a.counts[f]=m;}
+      if(r.steps){a.stepsAvailableVisits++;a.omittedStepLabels+=r.omittedStepLabels||0;for(const [f,x] of Object.entries(r.steps)){const m=a.steps[f]||{visits:0,calls:0,totalWallMs:0,maxWallMs:0};m.visits++;m.calls+=x.calls;m.totalWallMs+=x.totalWallMs;m.maxWallMs=Math.max(m.maxWallMs,x.maxWallMs);a.steps[f]=m;}}
+      routes.set(key,a);if(detail.length<100)detail.push({version:g.version,...r});
+    }
+    return {schemaVersion:1,observedSnapshots:observed,invalidSnapshots:invalid,invalidReasons,invalidCurrentRoutes,currentRouteSamples,unscopedSnapshots:unscoped,duplicateSnapshots,scopes:groups.size,acceptedVisits:accepted,conflictingVisits:conflicting,stepsUnavailableVisits:stepsUnavailable,omittedVisitRows,detailOmitted:Math.max(0,accepted-detail.length),routes:[...routes.values()].sort((a,b)=>String(a.version).localeCompare(String(b.version))||a.route.localeCompare(b.route)),visitExamples:detail,note:'Producer route-visit snapshots, latest retained cumulative value per document-group/reset/visit; conflicting version groups excluded. Duplicate snapshot detection is bounded. Not added to Inspector browser totals. No raw QoL document IDs or URLs. Counts with fewer samples than visits are incomplete. Evicted or unmeasured visits remain unknown; wall and synchronous overlap are correlations, not CPU attribution.'};
+  }
+  function syncCounterReport(events){
+    const groups=new Map(),resolve=qolVersionContext(events).resolve;let unscoped=0,overlapSamples=0,ledgerSamples=0;
+    for(const e of events){const p=syncMetricSample(e);if(!p?.overlap&&!p?.ledger)continue;const d=scopeKey(e);if(!d||!validTime(e.ts)){unscoped++;continue;}const v=resolve(e),key=JSON.stringify([d,v.version]);const g=groups.get(key)||{version:v.version,overlap:{},ledger:{}};for(const name of ['overlap','ledger'])if(p[name]){if(name==='overlap')overlapSamples++;else ledgerSamples++;for(const [k,x] of Object.entries(p[name])){const r=g[name][k]||{samples:0,maxReported:0};r.samples++;r.maxReported=Math.max(r.maxReported,x);g[name][k]=r;}}groups.set(key,g);}
+    const versions=new Map();for(const g of groups.values()){const a=versions.get(g.version)||{version:g.version,documents:0,overlap:{},ledger:{}};a.documents++;for(const name of ['overlap','ledger'])for(const [k,x] of Object.entries(g[name])){const r=a[name][k]||{documents:0,samples:0,maxReported:0};r.documents++;r.samples+=x.samples;r.maxReported=Math.max(r.maxReported,x.maxReported);a[name][k]=r;}versions.set(g.version,a);}
+    return {schemaVersion:1,overlapSamples,ledgerSamples,unscopedSamples:unscoped,versions:[...versions.values()].sort((a,b)=>String(a.version).localeCompare(String(b.version))),note:'Sampled maxima, never sums of cumulative snapshots or account-wide totals. QoL scheduler may emit default zeros; zero is not proof of measured activity. Ledger/display counters are producer observations, not per-message durable receipts or new native generations. Imported model rows are not consumed.'};
+  }
+  const exportOperations=new Set(['api-history-export','api-history-append','api-history-resume','api-history-progress','saved-chain-audit','api-export-file','load-older-messages']);
+  const exportComplete=new Set(['chain-start-count-consistent','endpoint-exhausted-count-consistent','active-chain-verified-native-count-advisory']);
+  const exportIncomplete=new Set(['pagination-unverified','incremental-snapshot-unverified','active-chain-conflict-unverified','snapshot-changed-unverified','endpoint-ended-unverified']);
+  const exportOutcomes=new Set(['api-exhausted','api-chain-start','api-cursor-loop','api-no-progress','paused','cancelled','partial-requested','appended','no-new-rows','append-not-confirmed','restored','checked','contradictions','file-saved','download-completed','download-interrupted','download-in-progress','download-unconfirmed','file-error','completed','failed','error']);
+  const exportNumbers=['pages','expectedCount','rawUniqueCount','duplicateRawRows','missingRawIds','filteredCount','chainBreaks','linksChecked','requests','cachedMessagesReused','newlyRetrievedMessages','elapsedMs','originalRetrievalMs','currentRetrievalMs','currentVerificationMs','currentRestoreMs','currentRunMs','requestMs','networkMs','checkpointMs','chainVerificationCpuMs','rawRowsChecked','distinctSavedIds','duplicateSavedIds','contradictions','originalLinksChecked','originalContradictions','missingLinkEvidence','explicitStartBeforeEnd','examplesOmitted','verificationWallMs','pageReadWallMs','comparisonCpuMs','fileGenerationWallMs','compressionPipelineWallMs','fileTotalWallMs','serializationCpuMs','encodingCpuMs','pipelineWallMs','sinkWriteWallMs','downloadConfirmationWallMs','outputBytes','retries','authRefreshes'];
+  function chatExportSample(e){
+    if(e?.type!=='qol'||e.subtype!=='operation-end'||e.feature!=='chat-export'||!exportOperations.has(e.operation))return null;
+    const projected=own(e,'qolChatExportTerminalEvidence'),p=projected?{}:e.payload||{},m=projected?[e.qolChatExportTerminalEvidence]:[e.meta,p.meta,p.result?.meta,p,p.chatExportEvidence],src=[...m,...m.map(x=>x?.currentSessionTimings),...m.map(x=>x?.currentExportTimings)];const out={operation:e.operation};
+    const outcomes=(projected?[e.qolChatExportTerminalEvidence?.outcome]:[e.outcome,p.outcome,p.chatExportEvidence?.outcome]).filter(x=>x!=null);if(outcomes.length&&outcomes.every(x=>x===outcomes[0]&&exportOutcomes.has(x)))out.outcome=outcomes[0];
+    for(const k of exportNumbers){const x=readAgreed(src,k,v=>syncNum(v)!==null);if(x!==undefined)out[k]=x;}
+    const cumulative=readAgreed(src.flatMap(x=>[{wall:x?.cumulativeSessionWallMs},{wall:x?.cumulativeExportWallMs},{wall:x?.cumulativeWallMs}]),'wall',v=>syncNum(v)!==null);if(cumulative!==undefined)out.cumulativeWallMs=cumulative;
+    const diff=readAgreed(src,'rawCountDifference',x=>Number.isSafeInteger(x)&&Math.abs(x)<=1e9);if(diff!==undefined)out.rawCountDifference=diff;
+    for(const k of ['headChanged','rawCountMatches','compressionEnabled']){const x=readAgreed(src,k,v=>typeof v==='boolean');if(x!==undefined)out[k]=x;}
+    for(const [k,valid] of [['completeness',x=>exportComplete.has(x)||exportIncomplete.has(x)],['elapsedTimingKind',x=>['current-session-wall','legacy-cumulative-session-wall'].includes(x)],['format',x=>['json','json.gz','html','txt','text','markdown','md'].includes(x)]]){const x=readAgreed(src,k,valid);if(x!==undefined)out[k]=x;}
+    return out;
+  }
+  function chatExportEvidence(events){
+    const groups=new Map();let excludedRows=0,duplicates=0,conflicts=0;for(const e of events){const x=chatExportSample(e);if(!x)continue;const key=strictTrace(e);if(!key){excludedRows++;continue;}const id=JSON.stringify([key,e.traceSeq]),sig=JSON.stringify(x),old=groups.get(id);if(old){old.rows++;if(old.sig!==sig)old.conflict=true;}else groups.set(id,{sig,x,ts:e.sourceTs,rows:1,conflict:false});}
+    const counts={},outcomes={},completeness={},files={confirmed:0,unconfirmed:0,interrupted:0,error:0,unknown:0};const rows=[];
+    for(const g of groups.values()){if(g.conflict){conflicts+=g.rows;continue;}duplicates+=g.rows-1;const r=g.x;counts[r.operation]=(counts[r.operation]||0)+1;const o=r.outcome||'unknown';outcomes[o]=(outcomes[o]||0)+1;if(r.completeness)completeness[r.completeness]=(completeness[r.completeness]||0)+1;
+      if(r.operation==='api-export-file'){const k=['file-saved','download-completed'].includes(o)?'confirmed':['download-unconfirmed','download-in-progress'].includes(o)?'unconfirmed':o==='download-interrupted'?'interrupted':o==='file-error'?'error':'unknown';files[k]++;}
+      rows.push({ts:g.ts,...r,chainStatus:exportComplete.has(r.completeness)?'producer-reported-verified':exportIncomplete.has(r.completeness)?'producer-reported-unverified':'unknown'});
+    }
+    return {schemaVersion:1,terminalMarkers:rows.length,excludedRows,duplicates,conflicts,operations:counts,outcomes,completeness,files,recent:rows.sort((a,b)=>a.ts-b.ts).slice(-100),note:'Explicit producer operation-end markers only, not unique export jobs or independently verified files. Native count is advisory; negative rawCountDifference is retained. Append can be unverified. Current-session, cumulative and original retrieval timings are distinct; overlapping file pipeline phases are not additive. No private job or message identities.'};
+  }
+  function operationTimingSample(e){
+    if(e?.type!=='qol'||e.subtype!=='operation-end')return null;
+    const projected=own(e,'qolOperationTimingEvidence'),p=projected?{}:e.payload||{},sources=projected?[e.qolOperationTimingEvidence]:[e,p,e.meta,p.meta,p.result?.meta,p.qolOperationTiming],out={};
+    for(const [field,aliases] of Object.entries({initialSyncCallMs:['initialSyncCallMs'],activeProcessingMs:['activeProcessingMs','activeMs'],queueWaitMs:['queueWaitMs','queueDelayMs'],unattributedWallMs:['unattributedWallMs']})){
+      const v=readAgreed(sources.flatMap(s=>aliases.map(k=>({value:s?.[k]}))),'value',v=>syncNum(v)!==null);if(v!==undefined)out[field]=v;
+    }
+    const y=projected?null:yieldEvidence(e);if(y?.state==='valid')out.explicitYieldMs=y.yieldMs;else if(projected&&syncNum(e.qolOperationTimingEvidence?.explicitYieldMs)!==null)out.explicitYieldMs=e.qolOperationTimingEvidence.explicitYieldMs;
+    return Object.keys(out).length?out:null;
+  }
+  function operationTimingReport(events){
+    const unique=new Map();let excludedRows=0,duplicates=0,conflicts=0;for(const e of events){const p=operationTimingSample(e);if(!p)continue;const d=strictTrace(e);if(!d){excludedRows++;continue;}const k=JSON.stringify([d,e.traceSeq]),sig=JSON.stringify(p),old=unique.get(k);if(old){old.rows++;if(old.sig!==sig)old.conflict=true;}else unique.set(k,{p,sig,rows:1,conflict:false});}
+    const fields={};let markers=0;for(const g of unique.values()){if(g.conflict){conflicts+=g.rows;continue;}duplicates+=g.rows-1;markers++;for(const [k,v] of Object.entries(g.p)){const f=fields[k]||{samples:0,maxMs:0,totalReportedMs:0};f.samples++;f.maxMs=Math.max(f.maxMs,v);f.totalReportedMs+=v;fields[k]=f;}}
+    return {schemaVersion:1,markers,excludedRows,duplicates,conflicts,fields,note:'Explicit producer timing fields only. Initial synchronous calls, active processing, queue waits, explicit yields and unattributed wall time are separate measurements; fields may overlap and must not be added. None is measured CPU time. Missing and conflicting fields are not imputed.'};
+  }
+  function dislikeHelperCoverage(events){
+    const groups=new Map();for(const e of events){if(e.type!=='lifecycle'||e.subtype!=='page-start'||!scopeKey(e))continue;const x=e.qolDislikeHelperProfile;if(!['exact-job-route-candidate','dislike-flag-only'].includes(x))continue;const k=scopeKey(e),v=groups.get(k)||new Set();v.add(x);groups.set(k,v);}
+    let exact=0,flagOnly=0,conflicts=0;for(const v of groups.values())if(v.size>1)conflicts++;else if(v.has('exact-job-route-candidate'))exact++;else flagOnly++;
+    return {exactJobRouteCandidates:exact,flagOnlyDocuments:flagOnly,conflictingDocuments:conflicts,note:'Local route/job shape at document start, not proof QoL lightweight startup ran or that a vote persisted. Existing explicit Dislike terminal report remains authoritative for producer-reported outcomes; older captures have no new profile marker.'};
+  }
+
   function commonWorkloadWindows(a,b){
     const rows=meta=>{const w=meta?.fullCaptureVersions?.summary?.cumulativeWorkload?.comparisonBins;if(w?.widthMs!==300000||!Array.isArray(w.rows)||w.rows.length>576)return null;const m=new Map();for(const r of w.rows){if(!Number.isSafeInteger(r?.startTs)||r.startTs%300000||count(r.retainedObservations)===null||!r.retainedObservations||n(r.longTaskMs)===null||count(r.longTasksStarted)===null||count(r.missingTaskIntervals)===null||m.has(r.startTs))return null;m.set(r.startTs,r);}return m;};
     const x=rows(a),y=rows(b);if(!x||!y)return null;const keys=[...x.keys()].filter(k=>y.has(k)).sort((a,b)=>a-b);return {commonBins:keys.length,windowMs:keys.length*300000,firstTs:keys[0]??null,lastExclusiveTs:keys.length?keys.at(-1)+300000:null,baselineLongTasks:keys.length?sum(keys,k=>x.get(k).longTasksStarted):null,candidateLongTasks:keys.length?sum(keys,k=>y.get(k).longTasksStarted):null,baselineLongTaskMs:keys.length?sum(keys,k=>x.get(k).longTaskMs):null,candidateLongTaskMs:keys.length?sum(keys,k=>y.get(k).longTaskMs):null,baselineMissingTaskIntervals:keys.length?sum(keys,k=>x.get(k).missingTaskIntervals):null,candidateMissingTaskIntervals:keys.length?sum(keys,k=>y.get(k).missingTaskIntervals):null,note:'Common five-minute UTC bins with retained activity in both files, possibly non-contiguous. Excludes partial edge bins. No inference of complete coverage or same browser/profile.'};
   }
-  return {observerOptimization,dislikeEvidence,severeListingEvidence,lifecyclePhaseCoverage,selfSample,project,coverage,retentionAccounting,selfPerformance,comparison,workload,commonWorkloadWindows,storageForwardingScope,startupAndDialogEvidence,coordinationSample,confirmationMode,multiTabEvidence,lifecycleSample,yieldEvidence,outcomeClass,listingPerformance,directQolVersion,qolVersionContext};
+  return {cancelReasonSample,operationTimingSample,operationTimingReport,syncMetricSample,routePerformance,syncCounterReport,chatExportSample,chatExportEvidence,dislikeHelperCoverage,observerOptimization,dislikeEvidence,severeListingEvidence,lifecyclePhaseCoverage,selfSample,project,coverage,retentionAccounting,selfPerformance,comparison,workload,commonWorkloadWindows,storageForwardingScope,startupAndDialogEvidence,coordinationSample,confirmationMode,multiTabEvidence,lifecycleSample,yieldEvidence,outcomeClass,listingPerformance,directQolVersion,qolVersionContext};
 })();

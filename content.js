@@ -1,8 +1,8 @@
 (() => {
   // Static source stamp: never call the runtime manifest API from an injected
   // page script. The runtime API can disappear after a hot extension reload.
-  const INSPECTOR_VERSION = '0.1.33';
-  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.33-source-v1';
+  const INSPECTOR_VERSION = '0.1.34';
+  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.34-source-v1';
   const PAGE_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   // The main collector and the additive Driver-support probe are two IIFEs in
   // the same content-script world. Link their shutdowns by this *instance-local*
@@ -427,6 +427,21 @@ function inspectorRedactUrlsInText(value) {
     if (Array.isArray(value)) out.count = value.length;
     return out;
   }
+  // Route-scope identities are local ordinals, never raw QoL document strings.
+  const qolRouteDocuments=new Map();
+  function qolRouteDocumentGroup(value){
+    if(!qolRouteDocuments.has(value)){
+      if(qolRouteDocuments.size>=16)return null;
+      qolRouteDocuments.set(value,qolRouteDocuments.size+1);
+    }
+    return qolRouteDocuments.get(value);
+  }
+  function dislikeHelperProfile(){
+    try{const u=new URL(location.href),p=u.searchParams,m=/^\/chat\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\/?$/i.exec(u.pathname);
+      if(p.get('dsQuickDislike')!=='1')return null;
+      return m&&p.get('dsQuickBotId')?.toLowerCase()===m[1].toLowerCase()&&!!p.get('dsQuickJobId')?'exact-job-route-candidate':'dislike-flag-only';
+    }catch(_){return null;}
+  }
   function sanitizeQolTrace(value, depth = 0) {
     if (depth > 7) return '[MAX_DEPTH]';
     if (value == null || typeof value === 'number' || typeof value === 'boolean') return value;
@@ -435,7 +450,18 @@ function inspectorRedactUrlsInText(value) {
     if (typeof value === 'object') {
       const out = {};
       for (const [k, v] of Object.entries(value).slice(0, 400)) {
-        if (isSecretKey(k)) out[k] = '[REDACTED]';
+        // Preserve typed Chat Export timing evidence without retaining any
+        // session identifier or relaxing the generic session privacy rule.
+        if(k==='cumulativeSessionWallMs') {if(typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=1e12)out.cumulativeExportWallMs=v;}
+        else if(k==='currentSessionTimings') {
+          if(v&&typeof v==='object'&&!Array.isArray(v)){
+            const t={};for(const f of ['cachedMessagesReused','newlyRetrievedMessages','currentRetrievalMs','currentVerificationMs','currentRestoreMs','currentRunMs'])if(typeof v[f]==='number'&&Number.isFinite(v[f])&&v[f]>=0&&v[f]<=1e12)t[f]=v[f];
+            if(Object.keys(t).length)out.currentExportTimings=t;
+          }
+        }
+        else if (isSecretKey(k)) out[k] = '[REDACTED]';
+        else if (k==='routePerformanceScope') {let reason=null;out[k]=globalThis.SCIQolScope?.routeScope(v,qolRouteDocumentGroup,r=>{reason=r;})??null;if(out[k]===null)out.routePerformanceRejection=reason||'scope-unavailable';}
+        else if(k==='routePerformanceRejection') continue; // receiver-generated reason only
         else if (QOL_PRIVATE_FIELD_RE.test(k)) out[k] = privateTraceSummary(v);
         else out[k] = sanitizeQolTrace(v, depth + 1);
       }
@@ -1297,11 +1323,11 @@ function quotaGenerationMetadata(v){
     const counts=match?{processed:+match[1],total:+match[2],created:+match[3],skipped:+match[4],remaining:+match[5]}:null;
     // The final 'Last interruption' line is historical, not the current status.
     const currentStatus=summary.split(/\r?\n|Last interruption:/i)[0].slice(0,400);
-    const phase=/No import progress for \d+ seconds/i.test(currentStatus)?'watchdog-interrupted':/Native keyword input changed/i.test(currentStatus)?'keyword-input-changed':/Native create form changed before submission/i.test(currentStatus)?'form-changed-before-submit':/Native import stopped|\binterrupted\b/i.test(currentStatus)?'interrupted':/\bcompleted\b/i.test(currentStatus)?'completed':/\bpaused\b/i.test(currentStatus)?'paused':/\b(cancelled|canceled)\b/i.test(currentStatus)?'cancelled':/\b(preparing|starting|reconciling)\b/i.test(currentStatus)?'preparing':/\b(running|importing|resuming)\b/i.test(currentStatus)?'running':'unclassified';
+    const phase=/No import progress for \d+ seconds/i.test(currentStatus)?'watchdog-interrupted':/Native update fields could not be verified\. No write submitted/i.test(currentStatus)?'update-fields-unverified':/Native keyword input changed/i.test(currentStatus)?'keyword-input-changed':/Native create form changed before submission/i.test(currentStatus)?'form-changed-before-submit':/Native import stopped|\binterrupted\b/i.test(currentStatus)?'interrupted':/\bcompleted\b/i.test(currentStatus)?'completed':/\bpaused\b/i.test(currentStatus)?'paused':/\b(cancelled|canceled)\b/i.test(currentStatus)?'cancelled':/\b(preparing|starting|reconciling)\b/i.test(currentStatus)?'preparing':/\b(running|importing|resuming)\b/i.test(currentStatus)?'running':'unclassified';
     // A generic interrupted status may carry its detail in a separate historical line.
     // Keep that reason separate so a resumed/running job is never misclassified.
     const lastInterruption=summary.match(/Last interruption:\s*([^\r\n]{0,400})/i)?.[1]||'';
-    const lastInterruptionReason=/No import progress for \d+ seconds/i.test(lastInterruption)?'watchdog-interrupted':/Native keyword input changed/i.test(lastInterruption)?'keyword-input-changed':/Native create form changed before submission/i.test(lastInterruption)?'form-changed-before-submit':/Native import stopped/i.test(lastInterruption)?'interrupted':null;
+    const lastInterruptionReason=/No import progress for \d+ seconds/i.test(lastInterruption)?'watchdog-interrupted':/Native update fields could not be verified\. No write submitted/i.test(lastInterruption)?'update-fields-unverified':/Native keyword input changed/i.test(lastInterruption)?'keyword-input-changed':/Native create form changed before submission/i.test(lastInterruption)?'form-changed-before-submit':/Native import stopped/i.test(lastInterruption)?'interrupted':null;
     // Native modal observed in saved HTML: name/content controls and aria-label Save.
     // Scope Save to the same bounded ancestor, never read any field value.
     const names=document.querySelectorAll('input[name="name"]');
@@ -1958,7 +1984,7 @@ function quotaGenerationMetadata(v){
             priorDomMutationCount:pre.length, postResponseMessageMutationCount:pending.postMessageMutations || 0,
             mountedMessagesAtResponse:pending.mountedMessagesAtResponse,
             replyTextObserved:!!pending.replyTextObserved,
-            lateCheck:latenessMs>GENERATION_FOLLOWUP_MAX_LATENESS_MS, coverageLimited:document.hidden || latenessMs>GENERATION_FOLLOWUP_MAX_LATENESS_MS,
+            intendedDelayMs:delayMs,actualDelayMs,latenessMs,lateCheck:latenessMs>GENERATION_FOLLOWUP_MAX_LATENESS_MS, coverageLimited:document.hidden || latenessMs>GENERATION_FOLLOWUP_MAX_LATENESS_MS,
             signalConfidence:pending.firstMessageDomTs?(pending.matchedReplyId?'high':'low'):(pending.replyPresentAtResponse?'high':'unverified')});
         }
         pendingGenerationRenders.delete(activeMeta.relatedRequestId);
@@ -3767,7 +3793,7 @@ function quotaGenerationMetadata(v){
       setTimeout(() => announceInspectorToQol('startup-retry'), 1000);
       setTimeout(() => { announceInspectorToQol('startup-settled'); requestQolMetrics('startup-settled'); }, 3000);
     }
-    emit({ type: 'lifecycle', subtype: 'page-start', title: document.title, href: redactString(location.href), userAgent: navigator.userAgent, wasDiscarded: !!document.wasDiscarded, interaction: interactionState(), inspectorVersion: INSPECTOR_VERSION, contentScriptBuildId: INSPECTOR_CONTENT_BUILD, qolIdentity: passiveQolIdentity(), captureProfile: isQolWorkerPage() ? 'qol-worker-lite' : IS_IOS_WEBKIT ? 'ios-webkit-lightweight' : IS_MOBILE_LIGHTWEIGHT ? 'firefox-android-lightweight' : 'adaptive-lite' });
+    emit({ type: 'lifecycle', subtype: 'page-start', qolDislikeHelperProfile: dislikeHelperProfile(), title: document.title, href: redactString(location.href), userAgent: navigator.userAgent, wasDiscarded: !!document.wasDiscarded, interaction: interactionState(), inspectorVersion: INSPECTOR_VERSION, contentScriptBuildId: INSPECTOR_CONTENT_BUILD, qolIdentity: passiveQolIdentity(), captureProfile: isQolWorkerPage() ? 'qol-worker-lite' : IS_IOS_WEBKIT ? 'ios-webkit-lightweight' : IS_MOBILE_LIGHTWEIGHT ? 'firefox-android-lightweight' : 'adaptive-lite' });
     if (isQolWorkerPage()) emit({ type: 'performance', subtype: 'worker-capture-profile', workerRole: PAGE_ROLE, domObserver: false, resourceTiming: 'aggregated-with-outliers', interaction: interactionState() });
     emit({ type: 'lifecycle', subtype: 'network-connectivity', connectivity: connectionState(), interaction: interactionState() });
     setTimeout(() => { observeNativeTier('startup-settled'); loreFormWitness('startup-settled'); captureLightweightStateSnapshot('page-start', false, false).catch(() => {}); }, 1200);

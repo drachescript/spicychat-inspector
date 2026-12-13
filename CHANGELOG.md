@@ -1,3 +1,14 @@
+## 0.1.34
+- Accept the additive QoL 0.3.25 Lorebook recovery contract: bounded phase, field-failure, recovery-outcome and interruption-category labels; distinguish current-run recoveries/reconciliations from checkpoint totals and native writes. Report explicit card-filter cancellation reasons without inferring missing causes. Existing v2 protocol and passive capture unchanged. Use retained page-start/pressure observations for pending-delivery spans so dropped compact event families cannot change that measurement.
+- Group explicit Lorebook import summaries, terminal checkpoints and native-step interruption evidence without counting subsequent writes as import progress; classify creation/replacement and report PATCH and POST submission candidates separately. Preserve partial and conflicting producer evidence.
+- Recognize the native update-fields verification interruption status in the existing form observer; add bounded route-snapshot rejection reasons and explicit editor-route families without retroactively assigning unknown visits.
+- Separate historical last-sampled pending deliveries by later document/lifecycle evidence; distinguish scheduled generation final checks from producer-flagged late checks and retain existing callback timing metadata. No new observers, polls, native requests, or retry actions.
+- Accept optional bounded QoL protocol-v2 route-visit snapshots, using local document ordinals, reset and visit sequences; separate latest cumulative observations, conflicts, unavailable step detail, and version scope from Inspector browser totals. QoL producer forwarding remains required.
+- Report explicit synchronous/wall-only overlap and operation timing fields separately, and sampled model-ledger/display counters without inferring durable message receipts, actual model execution or imported native generations.
+- Preserve typed Chat Export audit, append, progress, resume, history and file terminal evidence; native count advisory, chain verification, original/current/cumulative timing and file outcomes remain independent. Keep redacted/missing source fields unavailable.
+- Recognize exact Dislike helper job route shape at the existing page-start marker, separate from actual lightweight startup or rating verification. Source-map lifecycle codes for QoL 0.3.23 only; explicit names and mapping conflicts remain separate. No new polling, DOM observers, native requests, permissions, database migration, upload or Android analyser.
+- Synchronize authorized Inspector 0.1.34 version stamps, preserve historical producer stamps and Archive/Test Driver contracts.
+
 ## 0.1.33
 - Synchronize the authorized manifest version with content, bridge, receiver, exporter and UI version stamps. Preserve historical producer stamps and existing diagnostic behavior.
 
