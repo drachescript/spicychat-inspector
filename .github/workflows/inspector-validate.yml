@@ -21,6 +21,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -29,6 +31,10 @@ jobs:
           python3 scripts/test_normalize_manifest.py
           python3 scripts/normalize_manifest.py
           python3 scripts/normalize_manifest.py --check
+      - name: Synchronize manifest-only version updates
+        run: |
+          python3 scripts/test_sync_release_version.py
+          python3 scripts/sync_release_version.py
 
       - name: Check JavaScript syntax
         run: |
@@ -78,26 +84,34 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-      - name: Persist validated manifest formatting on main
+      - name: Persist validated release metadata on main
         id: format_repair
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 scripts/normalize_manifest.py
-          if git diff --quiet -- manifest.json; then
+          python3 scripts/sync_release_version.py
+          if git diff --quiet HEAD; then
             exit 0
           fi
-          [[ "$(git diff --name-only)" == "manifest.json" ]]
-          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" != "$GITHUB_SHA" ]]; then
+          while IFS= read -r file; do
+            case "$file" in
+              manifest.json|content.js|bridge.js|background.js|diagnostic-runtime-version.js|popup.html|inspector.html|CHANGELOG.md) ;;
+              *) echo "::error::Unexpected metadata repair path: $file"; exit 1 ;;
+            esac
+          done < <(git diff --name-only HEAD)
+          remote="$(timeout 60s git ls-remote origin refs/heads/main)"
+          [[ -n "$remote" ]] || { echo "::error::Remote main missing"; exit 1; }
+          if [[ "${remote%%$'\t'*}" != "$GITHUB_SHA" ]]; then
             echo "::notice::Newer main superseded this repair."
             echo "handled=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -- manifest.json
-          git commit -m "chore: normalize manifest JSON formatting"
+          git add -- manifest.json content.js bridge.js background.js diagnostic-runtime-version.js popup.html inspector.html CHANGELOG.md
+          git commit -m "chore: synchronize validated release metadata"
           git push origin HEAD:refs/heads/main
           echo "handled=true" >> "$GITHUB_OUTPUT"
           gh workflow run inspector-validate.yml --ref main
