@@ -106,7 +106,8 @@
   const steps=new Set(['accessibility','performance mode','chat width','chat top bar','chat UI','mobile chat layout','composer','chat tags','chat backgrounds','chat backgrounds refresh','card hiding','card hiding settled','card collection','card normalization','card normalization yield wait','card filtering','card filtering yield wait','card block buttons','creator favorite buttons','premium cleanup','sidebar','top bar','bot archive profile capture','archive chat freshness storage read awaited wall','archive chat existing character lookup awaited wall','archive chat storage read awaited wall','archive chat storage write awaited wall','archive profile storage write awaited wall','archive chat refresh','message options','failed message helper','auto images','persona page','personas','persona editor capture','tag template button','message removal draft guard','saved chat actions cleanup','critical pass','critical full pass','slow pass','message lane','pagination tools','animation controls','card hide safety recovery','mark current chat opened','Android app controls','notifications','advert banners','model selector','OOC','chat export','listing refill','bot name expander','public lorebook blocking/history','my creations backup']);
   function routeScope(raw,group,onReject){
     const reject=reason=>{if(typeof onReject==='function')onReject(reason);return null;};
-    if(!obj(raw))return reject('scope-unavailable');
+    if(raw==null||raw==='[REDACTED]'||raw==='[MAX_DEPTH]'||raw?.redacted===true)return reject('scope-unavailable');
+    if(!obj(raw))return reject('invalid-scope-shape');
     if(raw.schema!==1)return reject('unsupported-schema');
     if(int(raw.reset)===null||num(raw.documentAgeMs)===null)return reject('invalid-reset-or-age');
     if(!Array.isArray(raw.visits)||raw.visits.length<1||raw.visits.length>12)return reject('invalid-visit-array');
@@ -136,7 +137,7 @@
     }
     return {schema:1,documentGroup:doc,documentAgeMs:raw.documentAgeMs,reset:raw.reset,visits};
   }
-  const rejectionReasons=new Set(['scope-unavailable','unsupported-schema','invalid-reset-or-age','invalid-visit-array','document-group-unavailable','invalid-visit-sequence','unknown-route-family','invalid-visit-duration','invalid-visit-counter','inconsistent-visit-counters','unavailable-before-report','conflicting-projection']);
+  const rejectionReasons=new Set(['scope-unavailable','invalid-scope-shape','unsupported-schema','invalid-reset-or-age','invalid-visit-array','document-group-unavailable','invalid-visit-sequence','unknown-route-family','invalid-visit-duration','invalid-visit-counter','inconsistent-visit-counters','unavailable-before-report','conflicting-projection']);
   const rejectionReason=v=>rejectionReasons.has(v)?v:null;
   root.SCIQolScope=Object.freeze({routeScope,rejectionReason});
 })(globalThis);

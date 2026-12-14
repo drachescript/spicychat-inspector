@@ -646,14 +646,16 @@ function buildRecentPerformanceComparison(events, windowMs = 20*60*1000) {
   return {available:previous.coverageMs>=Math.min(windowMs,5*60*1000),windowMs,recent,previous,longTaskRatio:previous.longTaskMs>0?Math.round((recent.longTaskMs/previous.longTaskMs)*100)/100:null,loafRatio:previous.loafBlockingMs>0?Math.round((recent.loafBlockingMs/previous.loafBlockingMs)*100)/100:null};
 }
 function buildPageInstanceHotspots(events) {
-  const pages=new Map();
+  const pages=new Map(),routeCache=new Map();
+  // Route parsing is pure for an unchanged URL. Bound the cache to this report.
+  const cachedRoute=u=>{if(routeCache.has(u))return routeCache.get(u);const r=routeLabel(u);if(routeCache.size<4096)routeCache.set(u,r);return r;};
   for(const e of events){
     if(!e.pageId)continue;
     const currentUrl=e.pageUrl||e.url||'';
     const x=pages.get(e.pageId)||{pageId:e.pageId,firstUrl:currentUrl,lastUrl:currentUrl,firstTs:eventTs(e),lastTs:eventTs(e),longTasks:0,longTaskMs:0,maxLongTaskMs:0,domMutations:0,noOp:0,qolRelated:0,generations:0,routeChanges:0,routeWork:new Map()};
     x.firstTs=Math.min(x.firstTs,eventTs(e));x.lastTs=Math.max(x.lastTs,eventTs(e));if(!x.firstUrl)x.firstUrl=currentUrl;if(currentUrl)x.lastUrl=currentUrl;
     if(e.type==='lifecycle'&&e.subtype==='route-change')x.routeChanges++;
-    const r=routeLabel(currentUrl); const rw=x.routeWork.get(r)||{route:r,longTaskMs:0,longTasks:0,domMutations:0};
+    const r=cachedRoute(currentUrl); const rw=x.routeWork.get(r)||{route:r,longTaskMs:0,longTasks:0,domMutations:0};
     if(e.type==='performance'&&e.subtype==='long-task'){x.longTasks++;x.longTaskMs+=e.durationMs||0;x.maxLongTaskMs=Math.max(x.maxLongTaskMs,e.durationMs||0);rw.longTasks++;rw.longTaskMs+=e.durationMs||0;}
     if(e.type==='dom'&&e.subtype==='mutation-batch'){x.domMutations+=e.stats?.totalMutations||0;x.noOp+=e.stats?.noOp||0;x.qolRelated+=e.stats?.qolRelated||0;rw.domMutations+=e.stats?.totalMutations||0;}
     if(isChatSuccessResponse(e))x.generations++;
@@ -1126,6 +1128,7 @@ function buildCaptureHealthDiagnostics(events) {
     observerOptimization,
     observerReplyTextChecksCoalesced: observerOptimization.replyTextChecksCoalesced,
     observerFastSnapshotCacheHits: observerOptimization.fastSnapshotCacheHits,
+    observerHiddenReplyCheckPassesSkipped:observerOptimization.hiddenReplyCheckPassesSkipped, observerFastPatternCacheHits:observerOptimization.fastPatternCacheHits,
     observerBudgetSkippedMutationRecords: domBatches.reduce((n,e)=>n+(e.stats?.budgetSkippedMutationRecords || 0),0),
     observerBudgetExceededCallbacks: domBatches.reduce((n,e)=>n+(e.stats?.budgetExceededCallbacks || 0),0),
     observerRecordLimitCallbacks: domBatches.reduce((n,e)=>n+(e.stats?.recordLimitCallbacks || 0),0),
@@ -1174,9 +1177,9 @@ function compareVersionStrings(a, b) {
   return String(a||'').localeCompare(String(b||''));
 }
 
-function buildVersionDiagnostics(events) {
+function buildVersionDiagnostics(events,sharedVersionContext=null) {
   const qolByVersion = new Map();
-  const versionContext=SCI_REPORT.qolVersionContext(events);
+  const versionContext=sharedVersionContext||SCI_REPORT.qolVersionContext(events);
   const qEvents = events.filter(e => SCI_REPORT.directQolVersion(e).state==='explicit');
   for (const e of qEvents.slice().sort((a,b)=>(a.ts||0)-(b.ts||0))) {
     const identity = normalizedQolIdentity(e);
@@ -1431,6 +1434,7 @@ function compactVersionProjection(e) {
     ...(e.subtype==='metrics'?{qolSyncMetricEvidence:syncMetrics}:{}),
     ...(e.subtype==='operation-end'?{qolOperationTimingEvidence:operationTiming}:{}),
     ...(chatExportEvidence?{qolChatExportTerminalEvidence:chatExportEvidence}:{}),
+    ...(e.feature==='bot-backup'?{backupHelperEvidence:SCI_REPORT.backupHelperSample(e)}:{}),
     ...(e.feature==='lorebook-import'?{loreImportEvidence:loreImportTerminalProjection(e)}:{}),
     ...(e.feature==='card-filtering'&&e.operation==='hide-cards'&&e.subtype==='operation-end'?{qolCancelReasonEvidence:SCI_REPORT.cancelReasonSample(e)}:{}),
     payload:e.subtype === 'trace-aggregate' ? compactQolAggregatePayload(e.payload) : compactQolOptionsPayload(e) ?? (e.payload && typeof e.payload==='object' ? {
@@ -1458,10 +1462,10 @@ function compactVersionProjection(e) {
   if (e.type === 'lifecycle' && e.subtype === 'page-start') return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, qolDislikeHelperProfile:e.qolDislikeHelperProfile, inspectorVersion:e.inspectorVersion, wasDiscarded:e.wasDiscarded===true, href:e.href, pageUrl:e.pageUrl || e.url });
   if (e.type === 'lifecycle' && e.subtype === 'route-change') return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.to || e.url, from:e.from, to:e.to };
   if (e.type === 'lifecycle' && e.subtype === 'visibility-change') return {type:e.type,subtype:e.subtype,ts:e.ts,pageId:e.pageId,tabId:e.tabId,visibilityState:e.visibilityState || e.interaction?.visibilityState,pageUrl:e.pageUrl||e.url};
-  if (e.type === 'lifecycle' && /^(page-show|page-hide|page-freeze|page-resume)$/.test(e.subtype || '')) return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, persisted:typeof e.persisted==='boolean'?e.persisted:undefined });
+  if (e.type === 'lifecycle' && /^(page-show|page-hide|page-freeze|page-resume)$/.test(e.subtype || '')) return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, persisted:typeof e.persisted==='boolean'?e.persisted:undefined, ...(Object.hasOwn(e,'deliveryBeforeDeparture')?{deliveryBeforeDeparture:e.deliveryBeforeDeparture==null?null:SCI_REPORT.departureSample(e)||{invalid:true}}:{}) });
   if (e.type === 'performance' && e.subtype === 'page-pressure') return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.url, reason:e.reason, inspectorSelfSample:SCI_REPORT.selfSample(e.inspectorSelfSample), generationResearch:SCIGenerationResearch.project(e.generationResearch), pressureSampleMode:e.pressureSampleMode, pressureSamplerVersion:e.pressureSamplerVersion, pressureCacheDecision:e.pressureCacheDecision, cachedMeasurementAgeMs:e.cachedMeasurementAgeMs, relatedRequestId:e.relatedRequestId, generationResponseTs:e.generationResponseTs, backendDurationMs:e.backendDurationMs, actualDelayMs:e.actualDelayMs, coalescedGenerations:e.coalescedGenerations, spikeId:e.spikeId, domElements:e.domElements, mountedMessages:e.mountedMessages, mountedMessageKind:e.mountedMessageKind, jsHeapUsedBytes:e.jsHeapUsedBytes, jsHeapTotalBytes:e.jsHeapTotalBytes, resourceEntries:e.resourceEntries, resourceTimingCapacityHint:e.resourceTimingCapacityHint });
   if (e.type === 'performance' && e.subtype === 'resource-timing-buffer-full') return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.url, configuredSize:e.configuredSize, resourceEntries:e.resourceEntries, clearAttempted:e.clearAttempted, cleared:e.cleared, clearError:e.clearError, occurrence:e.occurrence, suppressedSinceLast:e.suppressedSinceLast };
-  if (e.type === 'dom' && e.subtype === 'mutation-batch') return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.url, stats:{ totalMutations:e.stats?.totalMutations||0, qolRelated:e.stats?.qolRelated||0, qolOwned:e.stats?.qolOwned||0, noOp:e.stats?.noOp||0, researchStatusMutations:e.stats?.researchStatusMutations||0, messageNodesAdded:e.stats?.messageNodesAdded||0, messageNodesRemoved:e.stats?.messageNodesRemoved||0, mountedMessages:e.stats?.mountedMessages, observerCallbacks:e.stats?.observerCallbacks, replyTextChecksCoalesced:e.stats?.replyTextChecksCoalesced, fastSnapshotCacheHits:e.stats?.fastSnapshotCacheHits, inspectorObserverMs:e.stats?.inspectorObserverMs, inspectorObserverWallMs:e.stats?.inspectorObserverWallMs, observerTimingContaminatedCallbacks:e.stats?.observerTimingContaminatedCallbacks||0, observerTimingContaminatedWallMs:e.stats?.observerTimingContaminatedWallMs, inspectorFlushMs:e.stats?.inspectorFlushMs, largeDomMode:e.stats?.largeDomMode===true, fastModeUsed:e.stats?.fastModeUsed===true, fastModeCallbacks:e.stats?.fastModeCallbacks||0, fastModeMutations:e.stats?.fastModeMutations||0, budgetSkippedMutationRecords:e.stats?.budgetSkippedMutationRecords, budgetExceededCallbacks:e.stats?.budgetExceededCallbacks||0, recordLimitCallbacks:e.stats?.recordLimitCallbacks||0, fastModeReasons:(e.stats?.fastModeReasons||[]).slice(0,6), maxObserverCallbackMs:e.stats?.maxObserverCallbackMs||0, observerCallbacksOver16ms:e.stats?.observerCallbacksOver16ms||0, observerCallbacksOver50ms:e.stats?.observerCallbacksOver50ms||0, topPatterns:(e.stats?.topPatterns||[]).slice(0,8) } });
+  if (e.type === 'dom' && e.subtype === 'mutation-batch') return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.url, stats:{ totalMutations:e.stats?.totalMutations||0, qolRelated:e.stats?.qolRelated||0, qolOwned:e.stats?.qolOwned||0, noOp:e.stats?.noOp||0, researchStatusMutations:e.stats?.researchStatusMutations||0, messageNodesAdded:e.stats?.messageNodesAdded||0, messageNodesRemoved:e.stats?.messageNodesRemoved||0, mountedMessages:e.stats?.mountedMessages, observerCallbacks:e.stats?.observerCallbacks, replyTextChecksCoalesced:e.stats?.replyTextChecksCoalesced, fastSnapshotCacheHits:e.stats?.fastSnapshotCacheHits, hiddenReplyCheckPassesSkipped:e.stats?.hiddenReplyCheckPassesSkipped, fastPatternCacheHits:e.stats?.fastPatternCacheHits, inspectorObserverMs:e.stats?.inspectorObserverMs, inspectorObserverWallMs:e.stats?.inspectorObserverWallMs, observerTimingContaminatedCallbacks:e.stats?.observerTimingContaminatedCallbacks||0, observerTimingContaminatedWallMs:e.stats?.observerTimingContaminatedWallMs, inspectorFlushMs:e.stats?.inspectorFlushMs, largeDomMode:e.stats?.largeDomMode===true, fastModeUsed:e.stats?.fastModeUsed===true, fastModeCallbacks:e.stats?.fastModeCallbacks||0, fastModeMutations:e.stats?.fastModeMutations||0, budgetSkippedMutationRecords:e.stats?.budgetSkippedMutationRecords, budgetExceededCallbacks:e.stats?.budgetExceededCallbacks||0, recordLimitCallbacks:e.stats?.recordLimitCallbacks||0, fastModeReasons:(e.stats?.fastModeReasons||[]).slice(0,6), maxObserverCallbackMs:e.stats?.maxObserverCallbackMs||0, observerCallbacksOver16ms:e.stats?.observerCallbacksOver16ms||0, observerCallbacksOver50ms:e.stats?.observerCallbacksOver50ms||0, topPatterns:(e.stats?.topPatterns||[]).slice(0,8) } });
   if (e.type === 'performance' && (e.subtype === 'long-task' || e.subtype === 'long-animation-frame')) return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, entryStartTs:e.entryStartTs, entryEndTs:e.entryEndTs, startTimeMs:e.startTimeMs, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, durationMs:e.durationMs||0, blockingDurationMs:e.blockingDurationMs, researchExport:e.researchExport||null, scripts:e.subtype==='long-animation-frame'?(e.scripts||[]).slice(0,8):undefined, inputCorrelation:e.inputCorrelation||null, qolOperationOverlapAtCapture:e.subtype==='long-task'?hasCaptureTimeQolOverlap(e):undefined, attribution:e.attribution||null, pageUrl:e.pageUrl || e.url, url:e.url || e.pageUrl });
   if (e.type === 'performance' && (e.subtype === 'generation-response-dom-signal' || e.subtype === 'generation-reply-text-observed' || e.subtype === 'generation-first-message-dom' || e.subtype === 'auto-lag-spike' || e.subtype === 'generation-followup-skipped-late')) return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageUrl:e.pageUrl || e.url, relatedRequestId:e.relatedRequestId, generationResponseTs:e.generationResponseTs, latencyMs:e.latencyMs, signalKind:e.signalKind, signalConfidence:e.signalConfidence, renderSignalVersion:e.renderSignalVersion,
     phase:e.phase, textChars:e.textChars, hasLayoutBox:e.hasLayoutBox, exactReplyIdMatched:e.exactReplyIdMatched, observation:e.observation, paintConfirmed:e.paintConfirmed, mountedMessagesAtResponse:e.mountedMessagesAtResponse, mountedMessages:e.mountedMessages, mountedDelta:e.mountedDelta, mountedMessageKind:e.mountedMessageKind, generationContentAdded:e.generationContentAdded===true, matchedReplyId:e.matchedReplyId===true, priorMessageReinserted:e.priorMessageReinserted===true, spikeId:e.spikeId, rollingWindowMs:e.rollingWindowMs, rollingLongTaskMs:e.rollingLongTaskMs, longTaskCount:e.longTaskCount, worstLongTaskMs:e.worstLongTaskMs, reason:e.reason, intendedDelayMs:e.intendedDelayMs, actualDelayMs:e.actualDelayMs, latenessMs:e.latenessMs, coalescedCount:e.coalescedCount });
@@ -3958,6 +3962,20 @@ function addStructuredResearchRuns(events,runs,criticalEvidence,normalEvidence){
     }
   }
 }
+function buildStructuredResearchTerminalCoverage(runs){
+  const blank=()=>({runs:0,matched:0,conflictingOrAmbiguous:0,notObserved:0,completedWithoutMatched:0,phaseBoundaryObserved:0,completedWithoutPhaseBoundary:0});
+  const out={normal:blank(),speed:blank()};
+  for(const r of runs){const row=out[r.kind];if(!row)continue;row.runs++;
+    const normal=r.structured?.normalDetails,speed=r.structured?.speedDetails;
+    const matched=r.kind==='normal'?!!normal?.terminalMarker:speed?.terminalMarker==='matched';
+    const ambiguous=String(r.structured?.association||'').startsWith('ambiguous')||r.terminalAmbiguous===true||speed?.terminalMarker==='conflicting';
+    const boundary=!ambiguous&&r.structured?.association==='unique-document-run-window'&&Number.isFinite(r.structured?.terminalBoundaryTs)&&r.structured.terminalBoundaryTs>=r.startTs&&(r.endTs==null||r.structured.terminalBoundaryTs<=r.endTs);
+    if(matched&&!ambiguous)row.matched++;else if(ambiguous)row.conflictingOrAmbiguous++;else row.notObserved++;
+    if(boundary)row.phaseBoundaryObserved++;
+    if(['completed','success'].includes(r.outcome)){if(!matched||ambiguous)row.completedWithoutMatched++;if(!boundary)row.completedWithoutPhaseBoundary++;}
+  }
+  return out;
+}
 function buildResearchRunDiagnostics(events) {
   const runs=[], active=new Map(), seen=new Set();let unmatchedStartup=0,unmatchedEnd=0;
   for(const e of events){if(e.type!=='qol'||e.feature!=='research-export'||!['operation-start','startup-ready','operation-end'].includes(e.subtype))continue;
@@ -3980,11 +3998,12 @@ function buildResearchRunDiagnostics(events) {
   const normalCriticalDelivery={...SCI_DIAG.criticalDelivery(normalCritical.rows),duplicateCopies:normalCritical.duplicates,conflictingIdentities:normalCritical.conflictingIdentities,unassociatedMarkers:normalCritical.rows.length-normalAssociated.size+normalCritical.unscoped};
   for(const r of runs){for(const k of ['_criticalSpeedRows','_qolSession','_criticalNormalRows','_normalSession','_normalStartSeq','_normalAmbiguous','_normalTerminalAccepted','_normalConflictParts','_normalCleanupConflict','_originalNormalEnd'])delete r[k];}
   const outcomes={},byKind={normal:0,speed:0};for(const r of runs){outcomes[r.outcome]=(outcomes[r.outcome]||0)+1;byKind[r.kind]++;}
+  const structuredTerminalCoverage=buildStructuredResearchTerminalCoverage(runs);
   for(const r of runs.slice(-20)){
     const overlaps=runs.some(o=>o!==r&&o.pageId===r.pageId&&o.startTs<=(r.endTs??Infinity)&&(o.endTs??Infinity)>=r.startTs);
     r.timing=overlaps?{note:'Overlapping runs on the same document; phase association unavailable.'}:researchRunTiming(events,r);
   }
-  return {runs:runs.length,byKind,outcomes,unmatchedStartup,unmatchedEnd,criticalDelivery,normalCriticalDelivery,recent:runs.slice(-20),note:'QoL-reported wall times may overlap and include network/storage waits. A missing terminal marker is not proof of interruption or failure. Cache reuse counts require explicit telemetry or archive manifest evidence; faster discovery alone does not establish a cache hit.'};
+  return {runs:runs.length,byKind,outcomes,structuredTerminalCoverage,unmatchedStartup,unmatchedEnd,criticalDelivery,normalCriticalDelivery,recent:runs.slice(-20),note:'QoL-reported wall times may overlap and include network/storage waits. A missing terminal marker is not proof of interruption or failure. Cache reuse counts require explicit telemetry or archive manifest evidence; faster discovery alone does not establish a cache hit.'};
 }
 function buildDislikeFailureDiagnostics(events) {
   const workers=[], posts=new Map(), failures=[], seen=new Set(), reasons={};
@@ -4169,7 +4188,8 @@ function buildSummary(events, captureBounds = null) {
   const inspectorWorkerActivity = buildInspectorWorkerActivityDiagnostics(events,pageRoleIndex);
   const qolTraceAvailability = buildQolTraceAvailabilityDiagnostics(events);
   const rateLimits = buildRateLimitDiagnostics(events);
-  const captureConfidence = buildCoverageConfidenceDiagnostics(events,buildCaptureHealthDiagnostics(events));
+  const captureHealth = buildCaptureHealthDiagnostics(events);
+  const captureConfidence = buildCoverageConfidenceDiagnostics(events,captureHealth);
   const performanceByContext = buildPerformanceContextDiagnostics(events,pageRoleIndex);
   const domRepetition = buildDomRepetitionDiagnostics(events);
   const severeFreezeTimeline = buildSevereFreezeTimeline(events,pageRoleIndex);
@@ -4347,8 +4367,9 @@ function buildSummary(events, captureBounds = null) {
   let latestQol=null,qolEventCount=0;
   for(const e of events){const q=normalizedQolIdentity(e);if(e.type!=='qol'&&!q.version)continue;qolEventCount++;if((q.version||q.build||/handshake|presence|ready|init/.test(e.subtype||''))&&(!latestQol||eventTs(e)>eventTs(latestQol)))latestQol=e;}
   const latestQolIdentity = normalizedQolIdentity(latestQol);
-  const versionDiagnostics = buildVersionDiagnostics(events);
-  const captureHealth = buildCaptureHealthDiagnostics(events);
+  const qolVersionContext=SCI_REPORT.qolVersionContext(events);
+  const versionDiagnostics = buildVersionDiagnostics(events,qolVersionContext);
+
   const scrollAndInput = buildScrollAndInputDiagnostics(events);
   const longTaskAttribution = buildLongTaskAttributionDiagnostics(events);
 
@@ -4480,6 +4501,8 @@ function buildSummary(events, captureBounds = null) {
 
   return {
     totalEvents: events.length,
+    departureDelivery: SCI_REPORT.departureDelivery(events),
+    backupHelperWorkload: SCI_REPORT.backupHelperWorkload(events),
     recordingCoverage: SCI_REPORT.coverage(events,captureBounds,captureHealth,researchExport?.runDiagnostics),
     inspectorSelfPerformance: SCI_REPORT.selfPerformance(events,captureHealth),
     generationResearch: SCIGenerationResearch.report(events),
@@ -4490,9 +4513,9 @@ function buildSummary(events, captureBounds = null) {
     qolListingPerformance: SCI_REPORT.listingPerformance(events),
     qolDislikeEvidence: SCI_REPORT.dislikeEvidence(events),
     severeListingEvidence: SCI_REPORT.severeListingEvidence(events),
-    adaptivePhaseCoverage: SCI_REPORT.lifecyclePhaseCoverage(events),
-    qolRoutePerformance: SCI_REPORT.routePerformance(events),
-    qolSyncCounters: SCI_REPORT.syncCounterReport(events),
+    adaptivePhaseCoverage: SCI_REPORT.lifecyclePhaseCoverage(events,qolVersionContext),
+    qolRoutePerformance: SCI_REPORT.routePerformance(events,qolVersionContext),
+    qolSyncCounters: SCI_REPORT.syncCounterReport(events,qolVersionContext),
     qolOperationTiming: SCI_REPORT.operationTimingReport(events),
     qolChatExportEvidence: SCI_REPORT.chatExportEvidence(events),
     qolDislikeHelperCoverage: SCI_REPORT.dislikeHelperCoverage(events),
@@ -4595,7 +4618,7 @@ function buildSummary(events, captureBounds = null) {
 }
 
 function renderOverview() {
-  const s = buildSummary(allEvents,{scope:"ui-sample",retainedEvents:storedTotal});
+  const s = buildSummary(allEvents,{scope:"ui-sample",retainedEvents:storedTotal,retentionAccounting:viewerRetentionAccounting});
   const chips = [
     ['Stored events', storedTotal.toLocaleString()], ['Loaded sample', s.totalEvents.toLocaleString()], ['Network', s.networkResponses.toLocaleString()], ['Errors', s.errors], ['Tracker-block noise', s.trackerNoiseErrors],
     ['Slow ≥1s', s.slowRequests], ['Long tasks', `${s.longTasks} / ${(s.longTaskTotalMs/1000).toFixed(1)}s`], ['LoAFs', `${s.longAnimationFrames} / ${(s.longAnimationFrameBlockingMs/1000).toFixed(1)}s block`], ['3rd-party resources', s.thirdPartyResources],
@@ -4615,6 +4638,8 @@ function renderOverview() {
   if(viewerRetentionAccounting){const r=viewerRetentionAccounting;extra.push(`<div><strong>Automatic retention pruning:</strong> ${r.prunedEvents.toLocaleString()} committed deletions since ${esc(new Date(r.trackingStartedAt).toISOString())} · ${r.completeSinceClear?'tracking covers this database/clear epoch':'earlier deletions unknown'}.</div>`);}
   if(own.pressureSamples)extra.push(`<div><strong>Inspector sampled overhead:</strong> ${own.sampledEmitCalls??"unknown"} timed emit calls · ${own.meanSampledEmitWallMs===null?"unknown":own.meanSampledEmitWallMs.toFixed(3)+" ms mean"} · ${own.deliveryUnconfirmed??"unknown"} unconfirmed entries at latest samples. Not total CPU.</div>`);
   if(own.pendingCoverage?.positivePendingDocuments){const p=own.pendingCoverage;extra.push(`<div><strong>Pending delivery context:</strong> ${p.positivePendingDocuments} documents with positive last-sampled pending counters · ${Object.entries(p.byLastEvidence).map(([k,v])=>`${esc(k)}: ${v.documents} docs / ${v.pending} pending`).join(" · ")}. Historical samples, not confirmed loss or current backlog.</div>`);}
+  if(s.departureDelivery?.validDocumentEpochSamples){const d=s.departureDelivery;extra.push(`<div><strong>Departure delivery samples:</strong> ${d.validDocumentEpochSamples} document observations (${d.byBoundary['bfcache-hide']?.documents||0} BFCache, ${d.byBoundary['non-persisted-hide']?.documents||0} non-persisted; ${d.backupHelperDocuments} backup helpers) · ${d.pending??'unknown'} submitted pending · ${d.queuedBeforeFlush??'unknown'} queued before final flush · ${d.additionalAcknowledgedStored??'unknown'} additional acknowledged stored since comparable pressure samples. Not final delivery receipts.</div>`);}
+  if(cov.retentionLimit!==null)extra.push(`<div><strong>Retention threshold:</strong> ${esc(cov.retentionThresholdState)} · ${cov.retentionExcessRows??'unknown'} retained rows above threshold · ${esc(cov.historicalPruningState)}. Excess is not deletion count.</div>`);
   if(compat.observed)extra.push(`<div><strong>Feature diagnostic compatibility:</strong> ${compat.recognized}/${compat.observed} mapped feature markers · ${compat.rejectedFields} rejected known fields · ${compat.unknownFields} null known fields. Unmapped is not necessarily unsupported.</div>`);
   if(s.generationQuotaResearch?.observedResponses){const q=s.generationQuotaResearch;extra.push(`<div><strong>Generation quota research:</strong> ${q.successfulResponses} successful response(s) · ${q.rateLimitedResponses} HTTP 429 · observed rolling 24h peak ${q.windows['24h'].peak} · ${q.recoveryEpisodes.length} observed recovery episode(s). <em>Support-reported quota reference; local observations do not establish actual reset time or countdown.</em></div>`);}
   if(s.generationQuotaResearch?.tierResearch){const t=s.generationQuotaResearch.tierResearch;if(t.tierObservations||t.profileObservations||t.responsesWithKnownTier)extra.push(`<div><strong>Subscription tier evidence:</strong> ${t.responsesWithKnownTier} generation response(s) with observed tier · ${t.responsesWithoutKnownTier} unknown · ${t.knownLabelTransitions} observed label change(s) · ${t.profilesWithRole}/${t.profileObservations} profile response(s) with allowlisted role evidence · ${t.responseEvidenceCounts['conflicting-tier-evidence-at-response']||0} conflicting generation observation(s). Resolved profile tier evidence: ${Object.entries(t.resolvedProfileTierCounts||{}).map(([tier,n])=>`${esc(tier)} ×${n}`).join(' · ')||'not observed'}. <em>Role mapping is support-confirmed; actual account usage remains unknown.</em></div>`);}
@@ -4657,6 +4682,8 @@ function renderOverview() {
   if ((s.severeFreezeTimeline?.count || 0) > 0 && !s.qolTraceAvailability?.explicitTraceEvents) {
     extra.push(`<div><strong>Stutter attribution incomplete:</strong> ${s.severeFreezeTimeline.count} recorded Long Task(s) ≥1 second but no detailed QoL trace events were available. For the next targeted reproduction, enable <strong>Detailed QoL internals → Normal</strong> in Inspector's popup. <em>The freezes are real, but cannot be assigned to QoL or native SpicyChat from absent tracing; Normal is opt-in and Deep has greater overhead.</em></div>`);
   }
+  if(s.backupHelperWorkload?.observedHelperDocuments||s.backupHelperWorkload?.verifiedFieldMarkers){const b=s.backupHelperWorkload;extra.push(`<div><strong>Bot backup helpers:</strong> ${b.observedHelperDocuments} observed helper documents · ${b.verifiedFieldMarkers} producer-verified field markers · ${b.markersByAction['helper-navigation']||0} navigation markers · median ${b.medianVerifiedWallMs??'unknown'} ms. Not verified backup files.</div>`);}
+  if(s.researchExport?.runDiagnostics?.structuredTerminalCoverage){const c=s.researchExport.runDiagnostics.structuredTerminalCoverage;extra.push(`<div><strong>Structured Research Export terminal coverage:</strong> ${Object.entries(c).map(([k,v])=>`${esc(k)} ${v.matched}/${v.runs} matched, ${v.completedWithoutMatched} reported completed without matched structured terminal; ${v.completedWithoutPhaseBoundary} without terminal phase boundary`).join(' · ')}. Missing marker is not failure.</div>`);}
   if(s.inspectorWorkerActivity?.workerPages){const w=s.inspectorWorkerActivity;extra.push(`<div><strong>Worker activity:</strong> ${w.workerPages} worker page(s) · ${w.browserObservedResponses.toLocaleString()} directly observed API responses · ${w.resourceTimingSummarizedRequests.toLocaleString()} Resource Timing aggregated requests. Most active: ${w.top.slice(0,3).map(x=>`${esc(x.role)} ${x.summaryRequests} resource timing(s), ${x.requestsObserved} API response(s)`).join(' | ')}. <em>These request layers may overlap; neither establishes unique bot checks or cache efficiency.</em></div>`);}
   if(s.captureConfidence){const c=s.captureConfidence;extra.push(`<div><strong>Capture coverage:</strong> ${esc(c.level)} · ${c.skippedMutationRecords.toLocaleString()} budget-skipped mutation record(s) · ${c.selfThrottleEvents} throttle notice(s) / ${(c.selfThrottleUnionMs/1000).toFixed(1)}s of page-lifecycle-bounded windows${c.selfThrottleAfterPageClose?` · ${c.selfThrottleAfterPageClose} notice(s) after page hide/freeze`:''} · ${c.resourceTimingBufferFullOccurrences} resource buffer-full occurrence(s). <em>Announced windows are not measured data loss; windows without observed page ends remain upper bounds.</em></div>`);}
   if(s.rateLimits?.http429){const r=s.rateLimits;extra.push(`<div><strong>Rate limits:</strong> ${r.http429} HTTP 429 response(s), codes ${Object.entries(r.byErrorCode).map(([k,v])=>`${esc(k)} ×${v}`).join(', ')}. <em>SC-001-5201 / “Too many requests” is not automatically a daily message cap.</em></div>`);}
@@ -4784,7 +4811,7 @@ function renderOverview() {
   if(s.severeListingEvidence?.severeRows){const d=s.severeListingEvidence;extra.push(`<div><strong>Severe Long Task clusters:</strong> ${d.severeRows} task(s) ≥1s · ${d.clusterCount} clusters (${d.repeatedClusters} repeated) with ≤10s gaps in the same document and route. Summed task time is not continuous freeze time.</div>`);}
   if(s.severeListingEvidence?.favoritesHeap?.comparableHeapDocuments){const h=s.severeListingEvidence.favoritesHeap,p=h.topPairs[0];extra.push(`<div><strong>Favorites heap/listing evidence:</strong> ${h.comparableHeapDocuments} comparable fresh sample pairs · ${h.positiveGrowthDocuments} grew${p?` · largest paired delta ${Math.round(p.deltaHeapBytes/1048576*10)/10} MiB, ${p.pairedListingSpans} exact listing spans within interval`:''}. Temporal context only; not leak or allocation attribution.</div>`);}
   if(s.adaptivePhaseCoverage?.groups?.length)extra.push(`<div><strong>Adaptive phase coverage:</strong> ${s.adaptivePhaseCoverage.groups.map(x=>`${esc(x.version||'version unknown')} (${esc(x.versionBasis)}): code ${x.code}${x.explicitName?` (explicit: ${esc(x.explicitName)})`:x.sourceMappedName?` (source mapping: ${esc(x.sourceMappedName)})`:''} ×${x.samples}`).join(' · ')}. Unknown versions/codes remain unmapped.</div>`);
-  if(s.qolRoutePerformance?.observedSnapshots){const r=s.qolRoutePerformance;extra.push(`<div><strong>QoL route performance:</strong> ${r.acceptedVisits} visits across ${r.scopes} document/reset/version scopes · ${r.invalidSnapshots} invalid snapshots${r.invalidSnapshots?` (${Object.entries(r.invalidReasons||{}).map(([k,v])=>`${esc(k)}: ${v}`).join(" · ")})`:""} · ${r.conflictingVisits} conflicting visits · ${r.stepsUnavailableVisits} visits without step detail. Producer snapshots, not added to browser totals.</div>`);}
+  if(s.qolRoutePerformance?.observedSnapshots){const r=s.qolRoutePerformance;extra.push(`<div><strong>QoL route performance:</strong> ${r.acceptedVisits} visits across ${r.scopes} document/reset/version scopes · ${r.unavailableSnapshots} unavailable · ${r.rejectedOtherSnapshots} other rejected · ${r.conflictingSnapshots} conflicting snapshots${r.invalidSnapshots?` (${Object.entries(r.invalidReasons||{}).map(([k,v])=>`${esc(k)}: ${v}`).join(" · ")})`:""} · ${r.conflictingVisits} conflicting visits · ${r.stepsUnavailableVisits} visits without step detail. Producer snapshots, not added to browser totals.</div>`);}
   if(s.qolSyncCounters?.overlapSamples||s.qolSyncCounters?.ledgerSamples){const r=s.qolSyncCounters;extra.push(`<div><strong>QoL overlap and model ledger:</strong> ${r.overlapSamples} overlap samples · ${r.ledgerSamples} ledger samples. See version-scoped sampled maxima in export; no CPU attribution or imported generations.</div>`);}
   if(s.qolChatExportEvidence?.terminalMarkers||s.qolChatExportEvidence?.excludedRows){const r=s.qolChatExportEvidence;extra.push(`<div><strong>QoL Chat Export verification:</strong> ${r.terminalMarkers} operation-end markers · ${r.files.confirmed} producer-confirmed files · ${r.files.unconfirmed} unconfirmed · ${r.files.interrupted} interrupted · ${r.files.error} file errors · ${r.excludedRows} unscoped. Chain completeness is separate from native count and download outcome.</div>`);}
   if(s.qolDislikeHelperCoverage?.exactJobRouteCandidates||s.qolDislikeHelperCoverage?.flagOnlyDocuments){const r=s.qolDislikeHelperCoverage;extra.push(`<div><strong>Dislike helper route coverage:</strong> ${r.exactJobRouteCandidates} exact-job route candidates · ${r.flagOnlyDocuments} flag-only documents. Not proof of lightweight startup or vote persistence.</div>`);}
@@ -4852,6 +4879,7 @@ function renderOverview() {
   if (Object.values(ac).some(Boolean)) extra.push(`<div><strong>Attribution:</strong> confirmed QoL ${ac.qolConfirmed}, likely QoL ${ac.qolLikely}, native SpicyChat ${ac.spicychatNative}, third-party ${ac.thirdParty}, other extension ${ac.otherExtension}, unknown/mixed ${ac.unknownMixed}.</div>`);
   if(s.nativeNavigation?.clicks||s.nativeNavigation?.results){const n=s.nativeNavigation;extra.push(`<div><strong>Native navigation:</strong> ${n.clicks} click(s) · ${n.results} follow-up(s) · ${n.sampled} comparable same-mode sample(s) · ${n.otherMenuChanged} same-mode other-menu change candidate(s) · ${n.miniToFull} mini→full menu activation(s), target open ${n.miniTargetOpened}, closed ${n.miniTargetClosed} · linked prior target toggled ${n.priorToggle}, preserved ${n.priorPreserved}, unknown ${n.priorUnknown} · linked other menu changed ${n.crossModeOtherChanged} · ${n.unpaired} unpaired / ${n.ambiguous} ambiguous correlation(s). <em>${esc(n.note)}</em></div>`);for(const r of n.recent.slice(0,5))extra.push(`<div>${esc(r.control)} · ${esc(r.before?.mode||'unknown')} → ${esc(r.after?.mode||'unknown')} · ${esc(r.reason)}${r.changedMenus.length?' · changed: '+esc(r.changedMenus.join(', ')):''}${r.transition?' · prior collapse '+esc(String(r.transition.priorCollapseRef??'unknown'))+' · target '+esc(r.transition.targetRelation)+' · other '+esc(r.transition.otherRelation):''}</div>`);}
   if (s.domSummary.batches) extra.push(`<div><strong>DOM churn:</strong> ${s.domSummary.totalMutations.toLocaleString()} mutations · ${s.domSummary.qolOwned.toLocaleString()} QoL-owned · ${s.domSummary.qolRelated.toLocaleString()} direct/owned ds-related · ${s.domSummary.noOp.toLocaleString()} no-op${s.domSummary.topPatterns[0] ? ` · top: ${esc(s.domSummary.topPatterns[0].pattern)} ×${s.domSummary.topPatterns[0].count}` : ''}.</div>`);
+  if(s.captureHealth?.observerHiddenReplyCheckPassesSkipped!=null||s.captureHealth?.observerFastPatternCacheHits!=null)extra.push(`<div><strong>Observer reuse:</strong> ${s.captureHealth.observerHiddenReplyCheckPassesSkipped??'unknown'} hidden reply-check passes skipped · ${s.captureHealth.observerFastPatternCacheHits??'unknown'} callback-local pattern cache hits. Counts, not measured CPU savings.</div>`);
   if (s.captureHealth?.pressureSnapshots) extra.push(`<div><strong>Page pressure:</strong> ${s.captureHealth.pressureSnapshots} snapshot(s) · max ${s.captureHealth.maxDomElements.toLocaleString()} DOM element(s)${s.captureHealth.maxMountedMessages ? ` · max ${s.captureHealth.maxMountedMessages} mounted message(s)` : ''}${s.captureHealth.maxJsHeapUsedBytes ? ` · max JS heap ${formatBytes(s.captureHealth.maxJsHeapUsedBytes)}` : ''}${s.captureHealth.maxResourceEntries ? ` · max ${s.captureHealth.maxResourceEntries} Resource Timing entries` : ''}${s.captureHealth.resourceTimingBufferFullEvents ? ` · buffer-full events ${s.captureHealth.resourceTimingBufferFullEvents} · clear attempts ${s.captureHealth.resourceTimingBufferClearAttempts||0} / ${s.captureHealth.resourceTimingBufferClears||0} succeeded${s.captureHealth.resourceTimingBufferClearFailures ? ` / ${s.captureHealth.resourceTimingBufferClearFailures} failed` : ''}` : ''}${s.captureHealth.observerFastModeCallbacks ? ` · fast observer ${s.captureHealth.observerFastModeCallbacks} callback(s) / ${s.captureHealth.observerFastModeMutations.toLocaleString()} mutation(s)` : ''}.</div>`);
   if (s.captureHealth && (s.captureHealth.pageFreezes || s.captureHealth.pageResumes || s.captureHealth.discardedPageStarts)) extra.push(`<div><strong>Browser page lifecycle (not Long Tasks):</strong> freeze ${s.captureHealth.pageFreezes} · resume ${s.captureHealth.pageResumes} · discarded/reloaded starts ${s.captureHealth.discardedPageStarts} · pagehide ${s.captureHealth.pageHides} · pageshow ${s.captureHealth.pageShows}. <em>Page freeze is a browser lifecycle signal, not a measured multi-second main-thread stall.</em></div>`);
   if (s.longTaskAttribution?.longTasks) extra.push(`<div><strong>Long Task attribution candidates:</strong> ${s.longTaskAttribution.loafFrameOverlap} / ${s.longTaskAttribution.longTasks} tasks overlapped Long Animation Frames; ${s.longTaskAttribution.loafScriptCandidates} had at least one script-source category, ${s.longTaskAttribution.captureTimeQolOperationOverlap ?? s.longTaskAttribution.explicitQolOperationOverlap} had explicit capture-time QoL overlap markers. Export-time reconstruction: ${s.longTaskAttribution.reconstructedQolOperationOverlap == null ? 'unavailable (no usable operation spans or task intervals)' : `${s.longTaskAttribution.reconstructedQolOperationOverlap}/${s.longTaskAttribution.reconstructedQolTasksChecked} timestamped tasks overlapped recorded QoL spans`}. These are separate evidence layers, not additive or proof of causation.</div>`);
@@ -5619,7 +5647,10 @@ async function exportJson() {
     await new Promise(resolve=>setTimeout(resolve,0));
     const summaryStart=performance.now();
     const fullCaptureVersions=sanitizeForExport(summarizeExportSnapshot({...snapshot,retentionLimit}));
+    receipt.fullSummaryWallMs=performance.now()-summaryStart;
+    const recentSummaryStart=performance.now();
     const recentSampleSummary=buildSummary(sanitizeForExport(recentSample),{scope:"ui-sample",retainedEvents:total,retentionLimit});
+    receipt.recentSampleSummaryWallMs=performance.now()-recentSummaryStart;
     receipt.summaryWallMs=performance.now()-summaryStart;
     snapshot.projected.length=0; // release projection once both summary calculations have finished
     recentSample.length=0; // local copy only
