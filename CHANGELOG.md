@@ -1,3 +1,6 @@
+## 0.1.35
+- Synchronize the authorized manifest version with content, bridge, receiver, exporter and UI version stamps. Preserve historical producer stamps and diagnostic behavior.
+
 ## 0.1.34
 - Reduce hidden mutation reply-check no-op work and reuse bounded callback-local target labels and sanitized patterns; preserve generation identity, final checks and existing observer budgets. Reuse capture-health and QoL version-context calculations and bounded route parsing in the summary; separate full and recent-summary export timings.
 - Add a pre-flush delivery sample to the existing page-hide boundary, separate unavailable route scope from malformed/conflicting evidence, clarify retention threshold versus committed pruning, report bot backup helper field markers and structured Research Export terminal coverage. No new observer, polling, request, permissions, migration or extra delivery message.
