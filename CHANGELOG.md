@@ -1,3 +1,11 @@
+## 0.1.36
+- Audit privacy boundaries: retain bounded public Typesense query structure, safe filter evidence, hit identities/technical fields and the exact reviewed public search URL key; unknown keys, personal criteria, authored text and credentials remain protected. Preserve typed session counters, technical authoring arrays and message-link fields; distinguish historical redactions from newly captured evidence.
+- Retain bounded native settings, Favorites and collection technical fields across bridge, content, storage and export; preserve typed pagination values. Protect credentials, personal fields and authored text. Keep historical redactions explicit and prevent generic array caps or duplicate pointers from silently hiding newly retained membership data.
+- Refine route counter rejection reasons and retain one bounded numeric relationship example, without accepting contradictory counters. Recognize Discovery and Story route families. Report prolonged explicit cooperative-yield operations separately from browser stalls.
+- Group Long Tasks and observer measurements by exact producer stamp; retain latest comparable runtime relationship evidence separately from historical mismatches. Synchronize content, bridge, receiver, exporter and UI stamps.
+- Accept typed Counter passive performance markers; classify sample-instant generation, maintenance and local cooldown context without claiming CPU or server reset evidence. Extend the local Driver comparison with phase metrics and exact retained-marker coverage by producer-reported delivery status. No new acknowledgement RPC, execution control or requests.
+- Reuse QoL export projections, skip already-read equal-key index records where supported and split export preparation timings. Preserve the single readonly snapshot, privacy transformations, cursor fallback and retention accounting.
+
 ## 0.1.35
 - Synchronize the authorized manifest version with content, bridge, receiver, exporter and UI version stamps. Preserve historical producer stamps and diagnostic behavior.
 

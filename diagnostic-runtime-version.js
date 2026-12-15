@@ -1,7 +1,7 @@
 /* Source stamps are observations, not a retrospective installation lookup. */
 (function(root){
   'use strict';
-  const EXPORTER_VERSION='0.1.35';
+  const EXPORTER_VERSION='0.1.36';
   const valid=v=>typeof v==='string'&&/^\d{1,5}\.\d{1,5}\.\d{1,5}$/.exec(v)?.[0]===v;
   const stamp=(v,b,kind)=>valid(v)&&typeof b==='string'&&b===`sci-${kind}-${v}-source-v1`?v:null;
   function content(e){return stamp(e?.recordingProducerVersion,e?.recordingProducerBuild,'content');}
@@ -14,10 +14,11 @@
     const producers=new Map(),legacy=new Map(),receivers=new Map(),receiverSources=new Map();
     const inc=(m,k)=>m.set(k,(m.get(k)||0)+1);
     const ts=v=>Number.isSafeInteger(v)&&v>0&&v<=253402300799999?v:null;
-    const newRelation=()=>({comparableRows:0,mismatchRows:0,missingRows:0,firstMismatchTs:null,lastMismatchTs:null,pairs:new Map(),overflowMismatchRows:0});
+    const newRelation=()=>({comparableRows:0,mismatchRows:0,missingRows:0,firstMismatchTs:null,lastMismatchTs:null,pairs:new Map(),overflowMismatchRows:0,lastComparableTs:null,latestComparableMatchRows:0,latestComparableMismatchRows:0});
     const relations={contentBridge:newRelation(),contentInstalledAtReceipt:newRelation(),bridgeInstalledAtReceipt:newRelation(),contentReceiverSource:newRelation(),receiverSourceInstalledAtReceipt:newRelation()};
     function compare(r,a,b,t){
       if(!a||!b){r.missingRows++;return;}r.comparableRows++;
+      if(t!==null&&(r.lastComparableTs===null||t>=r.lastComparableTs)){if(t!==r.lastComparableTs){r.lastComparableTs=t;r.latestComparableMatchRows=0;r.latestComparableMismatchRows=0;}if(a===b)r.latestComparableMatchRows++;else r.latestComparableMismatchRows++;}
       if(a===b)return;r.mismatchRows++;
       if(t!==null){r.firstMismatchTs=r.firstMismatchTs===null?t:Math.min(r.firstMismatchTs,t);r.lastMismatchTs=r.lastMismatchTs===null?t:Math.max(r.lastMismatchTs,t);}
       const key=JSON.stringify([a,b]);let row=r.pairs.get(key);
@@ -45,5 +46,12 @@
     }
     return {add,finish};
   }
-  const api={EXPORTER_VERSION,valid,content,bridge,actual,collector};if(typeof module==='object'&&module.exports)module.exports=api;else root.SCIRuntimeVersion=api;
+  function performanceByProducer(events){
+    const groups=new Map();for(const e of events){const task=e.type==='performance'&&e.subtype==='long-task',dom=e.type==='dom'&&e.subtype==='mutation-batch';if(!task&&!dom)continue;const version=actual(e),key=version??'unknown';let x=groups.get(key);if(!x){x={version,longTasks:0,longTaskMs:0,maxTaskMs:null,severeTasks:0,observerBatches:0,observerCallbacks:null,observerWallMs:null};groups.set(key,x);}
+      const number=v=>typeof v==='number'&&Number.isFinite(v)&&v>=0?v:null;
+      if(task){const d=number(e.durationMs);if(d===null)continue;x.longTasks++;x.longTaskMs+=d;x.maxTaskMs=Math.max(x.maxTaskMs??0,d);if(d>=1000)x.severeTasks++;}
+      else{x.observerBatches++;const c=number(e.stats?.observerCallbacks),w=number(e.stats?.inspectorObserverWallMs);if(c!==null)x.observerCallbacks=(x.observerCallbacks??0)+c;if(w!==null)x.observerWallMs=(x.observerWallMs??0)+w;}
+    }return {versions:[...groups.values()].sort((a,b)=>String(a.version).localeCompare(String(b.version))),note:'Exact content source stamps only; unknown is not the installed version. Retained event workloads differ; no causal or CPU inference.'};
+  }
+  const api={EXPORTER_VERSION,valid,content,bridge,actual,collector,performanceByProducer};if(typeof module==='object'&&module.exports)module.exports=api;else root.SCIRuntimeVersion=api;
 })(globalThis);

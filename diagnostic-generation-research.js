@@ -100,12 +100,12 @@
   const obj=x=>x&&typeof x==='object'&&!Array.isArray(x);
   const num=x=>typeof x==='number'&&Number.isFinite(x)&&x>=0&&x<=1e12?x:null;
   const int=x=>Number.isSafeInteger(x)&&x>=0&&x<=1e9?x:null;
-  const routes=new Set(['home','chat','chats','creator','chatbot','discover','favorites','personas','lorebooks','rulebooks','my-chatbots','my-lorebooks','my-rulebooks','create','account','other','favorite-bots','recommendations','lorebook','lorebook-editor','rulebook','rulebook-editor']);
+  const routes=new Set(['home','chat','chats','creator','chatbot','discover','favorites','personas','lorebooks','rulebooks','my-chatbots','my-lorebooks','my-rulebooks','create','account','other','favorite-bots','recommendations','lorebook','lorebook-editor','rulebook','rulebook-editor','discovery','story','stories']);
   // Static feature labels from the measured QoL runtime; unknown labels are
   // counted but not exported, since arbitrary keys can contain private text.
   const steps=new Set(['accessibility','performance mode','chat width','chat top bar','chat UI','mobile chat layout','composer','chat tags','chat backgrounds','chat backgrounds refresh','card hiding','card hiding settled','card collection','card normalization','card normalization yield wait','card filtering','card filtering yield wait','card block buttons','creator favorite buttons','premium cleanup','sidebar','top bar','bot archive profile capture','archive chat freshness storage read awaited wall','archive chat existing character lookup awaited wall','archive chat storage read awaited wall','archive chat storage write awaited wall','archive profile storage write awaited wall','archive chat refresh','message options','failed message helper','auto images','persona page','personas','persona editor capture','tag template button','message removal draft guard','saved chat actions cleanup','critical pass','critical full pass','slow pass','message lane','pagination tools','animation controls','card hide safety recovery','mark current chat opened','Android app controls','notifications','advert banners','model selector','OOC','chat export','listing refill','bot name expander','public lorebook blocking/history','my creations backup']);
   function routeScope(raw,group,onReject){
-    const reject=reason=>{if(typeof onReject==='function')onReject(reason);return null;};
+    const reject=(reason,evidence=null)=>{if(typeof onReject==='function')onReject(reason,evidence);return null;};
     if(raw==null||raw==='[REDACTED]'||raw==='[MAX_DEPTH]'||raw?.redacted===true)return reject('scope-unavailable');
     if(!obj(raw))return reject('invalid-scope-shape');
     if(raw.schema!==1)return reject('unsupported-schema');
@@ -119,10 +119,10 @@
       if(!obj(v)||int(v.visit)===null||v.visit<=last)return reject('invalid-visit-sequence');
       if(!routes.has(v.route))return reject('unknown-route-family');
       if(num(v.elapsedMs)===null||v.elapsedMs>raw.documentAgeMs+2)return reject('invalid-visit-duration');
-      last=v.visit;const out={visit:v.visit,route:v.route==='favorite-bots'?'favorites':v.route==='lorebook'?'lorebook-editor':v.route==='rulebook'?'rulebook-editor':v.route,elapsedMs:v.elapsedMs};
+      last=v.visit;const out={visit:v.visit,route:v.route==='favorite-bots'?'favorites':v.route==='lorebook'?'lorebook-editor':v.route==='rulebook'?'rulebook-editor':v.route==='discovery'?'discover':v.route,elapsedMs:v.elapsedMs};
       for(const k of ['count','overlap','syncOverlap','inputCount'])if(own(v,k)){const x=int(v[k]);if(x===null)return reject('invalid-visit-counter');out[k]=x;}
       for(const k of ['totalMs','maxMs','worstInputMs'])if(own(v,k)){const x=num(v[k]);if(x===null)return reject('invalid-visit-counter');out[k]=x;}
-      if(out.count!==undefined&&(out.overlap>out.count||out.syncOverlap>out.count)||out.overlap!==undefined&&out.syncOverlap>out.overlap||out.totalMs!==undefined&&out.maxMs>out.totalMs)return reject('inconsistent-visit-counters');
+      const reason=counterRelationship(out);if(reason)return reject(reason,rejectionDetail(out,reason));
       // The current producer sanitizer can omit the nested steps object. Keep
       // that distinct from a valid measured empty object, not zero work.
       if(obj(v.steps)){
@@ -137,7 +137,44 @@
     }
     return {schema:1,documentGroup:doc,documentAgeMs:raw.documentAgeMs,reset:raw.reset,visits};
   }
-  const rejectionReasons=new Set(['scope-unavailable','invalid-scope-shape','unsupported-schema','invalid-reset-or-age','invalid-visit-array','document-group-unavailable','invalid-visit-sequence','unknown-route-family','invalid-visit-duration','invalid-visit-counter','inconsistent-visit-counters','unavailable-before-report','conflicting-projection']);
+  function counterRelationship(v){
+    if(v.count!==undefined&&v.overlap>v.count)return 'overlap-exceeds-task-count';
+    if(v.count!==undefined&&v.syncOverlap>v.count)return 'sync-overlap-exceeds-task-count';
+    if(v.overlap!==undefined&&v.syncOverlap>v.overlap)return 'sync-overlap-exceeds-overlap';
+    if(v.totalMs!==undefined&&v.maxMs>v.totalMs)return 'max-task-exceeds-total';
+    return null;
+  }
+  function rejectionDetail(v,reason){
+    if(!obj(v)||!routes.has(v.route)||int(v.visit)===null||v.visit===0)return null;
+    const out={visit:v.visit,route:v.route};
+    for(const k of ['count','overlap','syncOverlap'])if(own(v,k)){if(int(v[k])===null)return null;out[k]=v[k];}
+    for(const k of ['totalMs','maxMs'])if(own(v,k)){if(num(v[k])===null)return null;out[k]=v[k];}
+    return counterRelationship(out)===reason&&reason!==null?out:null;
+  }
+  const rejectionReasons=new Set(['scope-unavailable','invalid-scope-shape','unsupported-schema','invalid-reset-or-age','invalid-visit-array','document-group-unavailable','invalid-visit-sequence','unknown-route-family','invalid-visit-duration','invalid-visit-counter','inconsistent-visit-counters','overlap-exceeds-task-count','sync-overlap-exceeds-task-count','sync-overlap-exceeds-overlap','max-task-exceeds-total','unavailable-before-report','conflicting-projection']);
   const rejectionReason=v=>rejectionReasons.has(v)?v:null;
-  root.SCIQolScope=Object.freeze({routeScope,rejectionReason});
+  root.SCIQolScope=Object.freeze({routeScope,rejectionReason,rejectionDetail});
+})(globalThis);
+
+/* Counter performance wire projection: sampled wall time, never CPU or a receipt. */
+(function(root){
+  const count=v=>Number.isSafeInteger(v)&&v>=0&&v<=1e8?v:null;
+  const stamp=v=>Number.isSafeInteger(v)&&v>=946684800000&&v<=4102444800000?v:null;
+  const ms=v=>typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=86400000?v:null;
+  const keys=['dom','history','rpc','storageRead','storageWrite'];
+  const delivery=v=>['posted-unverified','not-recording','verified','not-posted','failed','unavailable'].includes(v)?v:null;
+  function project(v){if(!v||typeof v!=='object'||Array.isArray(v))return null;const out={};
+    for(const k of ['mountedMessages','domNodes','recentLongTaskCount',...keys.map(k=>k+'Count')]){const x=count(v[k]);if(x!==null)out[k]=x;}
+    for(const k of ['recentLongTaskMs','recentLongTaskWorstMs',...keys.flatMap(k=>[k+'TotalMs',k+'WorstMs'])]){const x=ms(v[k]);if(x!==null)out[k]=x;}
+    if(Number.isSafeInteger(v.heapUsedBytes)&&v.heapUsedBytes>=0&&v.heapUsedBytes<=64*1024**3)out.heapUsedBytes=v.heapUsedBytes;
+    if(stamp(v.domSampleAt)!==null)out.domSampleAt=v.domSampleAt;
+    for(const k of ['hidden','focused'])if(typeof v[k]==='boolean')out[k]=v[k];
+    return Object.keys(out).length?out:null;
+  }
+  function sample(v){if(!v||typeof v!=='object')return null;const out={};const p=project(v.performance);if(p)out.performance=p;
+    if(stamp(v.cooldownDeadline)!==null)out.cooldownDeadline=v.cooldownDeadline;
+    const d=delivery(v.delivery);if(d)out.delivery=d;
+    return Object.keys(out).length?out:null;
+  }
+  root.SCICounterSample=Object.freeze({project,sample,stamp,delivery});
 })(globalThis);

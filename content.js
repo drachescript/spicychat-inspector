@@ -1,8 +1,8 @@
 (() => {
   // Static source stamp: never call the runtime manifest API from an injected
   // page script. The runtime API can disappear after a hot extension reload.
-  const INSPECTOR_VERSION = '0.1.35';
-  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.35-source-v1';
+  const INSPECTOR_VERSION = '0.1.36';
+  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.36-source-v1';
   const PAGE_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   // The main collector and the additive Driver-support probe are two IIFEs in
   // the same content-script world. Link their shutdowns by this *instance-local*
@@ -324,12 +324,205 @@
   let resourceEntriesSinceClear = 0;
   let resourceTimingProactiveClears = 0;
 
-  const PRIVATE_IDENTIFIER_KEY_RE = /^(?:x)?(?:guestuserid|guestid|userid|visitorid|deviceid|clientid|anonymousid|anonid|installationid|installid|fingerprintid)$/;
+  // Native settings/Favorites diagnostics v1. Identical in all four capture/export layers.
+// Keep technical fields and known resource identities, not arbitrary private strings.
+const SCI_NATIVE_SETTINGS = (() => {
+  const ID=/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+  const PSEUDO=/^\[(?:UUID|ID)-[1-9]\d{0,8}\]$/i;
+  const keyName=k=>String(k).replace(/[-_]/g,'').toLowerCase();
+  const ident=v=>typeof v==='string'&&(ID.test(v)||PSEUDO.test(v));
+  const obj=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
+  const safeKey=k=>/^[a-z_][a-z0-9_.-]{0,79}$/i.test(k)&&!['__proto__','prototype','constructor'].includes(k);
+  const secret=k=>/(?:authorization|cookie|password|passwd|secret|credential|apikey|searchkey|session|csrf|xsrf|jwt|psid|signature|frontendsign|(?:auth|access|refresh|id|bearer)token)/i.test(keyName(k))||/^(?:token|auth|bearer|key|sign|otp|pin|privatekey|verificationcode)$/.test(keyName(k));
+  const personal=k=>/^(?:idtoken|userid|guestuserid|guestid|creatoruserid|owneruserid|accountid|accountuuid|deviceid|visitorid|clientid|anonymousid|anonid|installationid|installid|fingerprintid|email|emailaddress|username|fullname|firstname|lastname|realname|displayname|name|nickname|phone|phonenumber|mobilephone|address|streetaddress|postalcode|zipcode|birthdate|birthday|dateofbirth|dob|age|gender|sex|ip|ipaddress|location|latitude|longitude|payment|billing|creditcard|cardnumber|account|profile|user|owner|creator|contact|userprofile|personalinfo|customer|customerid|subscriberid|memberid|taxid|nationalid|billingaddress|shippingaddress|address1|address2|avatarurl)$/.test(keyName(k));
+  const textPrivate=k=>/(?:description|highlights|greeting|personality|scenario|prompt|message(?:text|content)|definition|dialogue|notes|customtext|searchtext|rawbody|fulltext)/i.test(keyName(k));
+  const resourceFields=new Set(['likedbot','unlikedbot','likedbots','likedids','characterids','characterid','botid','collectionid','collectionids','ids','userpersonaid','defaultpersonaid','personaid','lorebookid','rulebookid','lastmessageid','messageid','previd','nextid','lastid']);
+  const enumFields=new Set(['language','languages','selectedlanguages','locale','locales','selectedtags','tags','theme','colortheme','color','accentcolor','mode','model','inferencemodel','engine','provider','font','fontfamily','fontsize','sort','sortby','order','direction','layout','chatlayout','textalignment','visibility','role','status','errorcode','code','type','state','version','platform','appearance','density','position']);
+  const safeEnum=v=>typeof v==='string'&&v.length<=128&&/^[\p{L}\p{N} _./:+#-]+$/u.test(v)&&!/\b(?:bearer|basic)\s|eyJ[A-Za-z0-9_-]+\.|sct_install_|(?:\d[ .-]?){8,}|https?:\/\/|[A-Za-z0-9+_=-]{40,}/i.test(v);
+  const safeCount=v=>Number.isSafeInteger(v)&&v>=0&&v<=1e9;
+  // Public search credentials are not account credentials. Pin the user-confirmed
+  // public scoped key by SHA-256, not by its raw value; unknown/rotated keys fail closed.
+  const SEARCH_ORIGIN='https://ts-lb.nd-api.com';
+  const SEARCH_KEY_SHA='25bbf7352cb4677b9f8a85b38b60b078d9c9cf3295963532dfd86344a8a4e14f';
+  let matchedPublicKey=null;
+  function sha256Ascii(s){
+    // Input here is bounded ASCII base64. Standard SHA-256, no asynchronous capture.
+    const K=[0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+    const H=[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    const bytes=Array.from(s,c=>c.charCodeAt(0));bytes.push(128);while(bytes.length%64!==56)bytes.push(0);bytes.push(0,0,0,0,(s.length*8)>>>24,(s.length*8)>>>16&255,(s.length*8)>>>8&255,(s.length*8)&255);
+    const R=(x,n)=>(x>>>n)|(x<<(32-n));
+    for(let o=0;o<bytes.length;o+=64){const w=new Int32Array(64);for(let i=0;i<16;i++){const j=o+i*4;w[i]=(bytes[j]<<24)|(bytes[j+1]<<16)|(bytes[j+2]<<8)|bytes[j+3];}for(let i=16;i<64;i++){const x=w[i-15],y=w[i-2];w[i]=w[i-16]+(R(x,7)^R(x,18)^(x>>>3))+w[i-7]+(R(y,17)^R(y,19)^(y>>>10));}let [a,b,c,d,e,f,g,h]=H;for(let i=0;i<64;i++){const t1=(h+(R(e,6)^R(e,11)^R(e,25))+((e&f)^(~e&g))+K[i]+w[i])|0,t2=((R(a,2)^R(a,13)^R(a,22))+((a&b)^(a&c)^(b&c)))|0;h=g;g=f;f=e;e=(d+t1)|0;d=c;c=b;b=a;a=(t1+t2)|0;}[a,b,c,d,e,f,g,h].forEach((v,i)=>H[i]=(H[i]+v)|0);}
+    return H.map(v=>(v>>>0).toString(16).padStart(8,'0')).join('');
+  }
+  function searchUrl(u){return u.origin===SEARCH_ORIGIN&&!u.username&&!u.password&&/^\/multi_search\/?$/.test(u.pathname);}
+  function publicSearchKey(u,k,v){if(!searchUrl(u)||String(k).toLowerCase()!=='x-typesense-api-key'||typeof v!=='string'||!/^[A-Za-z0-9+/=]{184}$/.test(v))return false;if(v===matchedPublicKey)return true;if(sha256Ascii(v)!==SEARCH_KEY_SHA)return false;matchedPublicKey=v;return true;}
+  // Only typed metrics, never session IDs or raw tokens. This also protects against
+  // a malicious string or object placed under a normally harmless counter name.
+  function technicalMetric(k,v){const n=keyName(k);return /^(?:sessioncount|sessions|sessiondurationms|sessionwallms|currentsessionwallms|cumulativesessionwallms|sessionelapsedms|sessionstartat|sessionstartedat|sessionendedat|sessionerrors|sessionretries|sessionmessages|sessionpages|authinvalidtoken|authinvalidtokencount|tokenexpired|tokenexpiryms|tokenexpiresat)$/.test(n)&&(typeof v==='boolean'||(typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=1e15));}
+  const SEARCH_FIELDS=new Set('query_by include_fields exclude_fields highlight_fields highlight_full_fields facet_by sort_by collection group_by group_limit text_match_type prefix infix typo_tokens_threshold drop_tokens_threshold num_typos filter_curated_hits facet_strategy exhaustive_search enable_highlight_v1 search_cutoff_ms max_facet_values page per_page limit offset use_cache search_time_ms search_cutoff found out_of count searchCount resultCount requestedCharacterIds filterPresent filterClauseNames text_match text_match_info vector_distance geo_distance_meters matched_tokens field field_name value count total_values min max avg sum'.split(' '));
+  const SEARCH_STRUCT=new Set('searches results hits document facet_counts counts stats request_params text_match_info highlight highlights filterClauseNames features features_with_sfw_lorebooks tags items'.split(' '));
+  const SEARCH_DOC=new Set('character_id id application_ids avatar_is_blurred avatar_is_nsfw avatar_url createdAt updatedAt definition_visible features features_with_sfw_lorebooks group_addable group_size_category has_lorebooks has_sfw_lorebooks has_private_lorebook has_rulebook is_nsfw lora_status name num_messages num_messages_24h rating_score rating_count tags title token_count type visibility language sub_characters_count definition_size_category voice_id'.split(' '));
+  const SEARCH_FILTER_FIELDS=new Set('character_id application_ids tags features features_with_sfw_lorebooks group_size_category definition_size_category language visibility type is_nsfw avatar_is_nsfw avatar_is_blurred definition_visible has_lorebooks has_sfw_lorebooks has_private_lorebook has_rulebook group_addable lora_status num_messages num_messages_24h rating_score rating_count token_count createdAt sub_characters_count'.split(' '));
+  function safeSearchString(v){return typeof v==='string'&&v.length<=2048&&/^[\p{L}\p{N} _.,:/+*#()\[\]<>=!`|&-]*$/u.test(v)&&!/(?:\b(?:Bearer|Basic)\s|eyJ[A-Za-z0-9_-]+\.|sct_install_|\bkp:|https?:\/\/|(?:\d[ .-]?){8,})/i.test(v);}
+  function splitFilter(v){
+    const parts=[];let start=0,quoted=false,brackets=0;
+    for(let i=0;i<v.length;i++){const c=v[i];if(c==='`'){quoted=!quoted;continue;}if(quoted)continue;if(c==='[')brackets++;else if(c===']'){if(--brackets<0)return null;}else if(c==='('||c===')'||c==='|'&&v[i+1]==='|')return null;else if(c==='&'&&v[i+1]==='&'&&brackets===0){parts.push(v.slice(start,i).trim());start=i+2;i++;if(parts.length>=100)return null;}}
+    if(quoted||brackets)return null;parts.push(v.slice(start).trim());return parts;
+  }
+  function safeFilter(v){
+    if(typeof v!=='string')return meta(v,'invalid-filter');if(v.length>300000)return {sizeLimited:true,chars:v.length};
+    // Do not split quoted or nested expressions into apparently complete clauses.
+    // Keep the precise safe filter only when every field and value is reviewed.
+    if(v.includes('[REDACTED]'))return '[REDACTED]';
+    const clauses=splitFilter(v);if(!clauses)return '[REDACTED]';
+    for(const clause of clauses){const m=/^\s*([a-zA-Z_][\w]*)\s*:\s*(.*?)\s*$/.exec(clause);if(!m||!SEARCH_FILTER_FIELDS.has(m[1]))return '[REDACTED]';const val=m[2];if(!/^[\p{L}\p{N} _.,/!<>=`\[\]-]*$/u.test(val)||/@|\b(?:bearer|password|token|secret|credential)\b|eyJ[A-Za-z0-9_-]+\.|sct_install_/i.test(val))return '[REDACTED]';if(['character_id','application_ids'].includes(m[1])){const ids=val.replace(/^[!= ]*/,'').replace(/^\[|\]$/g,'').split(',').map(x=>x.trim().replace(/^`|`$/g,''));if(!ids.every(ident))return '[REDACTED]';}else if(!/^(?:num_messages(?:_24h)?|rating_score|rating_count|token_count|createdAt|sub_characters_count)$/.test(m[1])&&/(?:\d[ .-]?){8,}/.test(val))return '[REDACTED]';}
+    return v;
+  }
+  function searchProject(value){
+    if(value==null)return value;if(typeof value==='string'){try{value=JSON.parse(value);}catch(_){return meta(value,'unparsed-search-body');}}
+    if(!obj(value))return meta(value,'unexpected-search-body');let remaining=40000;
+    function visit(v,k='',depth=0){
+      if(depth>12||remaining--<=0)return {sizeLimited:true};
+      if(secret(k)||personal(k)&&!['name','avatar_url'].includes(k))return v==='[REDACTED]'?v:obj(v)&&v.redacted===true?legacyMeta(v):meta(v,'private-field');
+      if(v==null||typeof v==='boolean'||typeof v==='number'&&Number.isFinite(v))return v;
+      if(typeof v==='string'){
+        if(/^\[REDACTED(?:_[A-Z]+)?\]$/.test(v))return v;
+        if(k==='q')return v==='*'||v===''?v:meta(v,'search-text');
+        if(k==='filter_by')return safeFilter(v);
+        if(['character_id','application_ids','id','voice_id'].includes(k)&&ident(v))return v;
+        if(k==='avatar_url'){try{const u=new URL(v);if(u.origin==='https://cdn.nd-api.com'&&!u.username&&!u.password&&!u.hash&&/^\/avatars\/[0-9a-f-]{36}\.(?:png|jpg|jpeg|webp)$/i.test(u.pathname)&&[...u.searchParams].every(([a,b])=>a==='class'&&/^image\d{1,4}x\d{1,4}$/.test(b)))return v;}catch(_){}return meta(v,'unclassified-url');}
+        if((SEARCH_FIELDS.has(k)||SEARCH_DOC.has(k)||k==='filterClauseNames')&&safeSearchString(v))return v;
+        return meta(v,'unclassified-search-text');
+      }
+      if(Array.isArray(v)){const cap=k==='hits'?500:k==='searches'||k==='results'?100:5000;const items=[];for(let i=0;i<v.length&&i<cap&&remaining>0;i++)items.push(visit(v[i],k,depth+1));return items.length===v.length?items:{sizeLimited:true,count:v.length,items};}
+      if(!obj(v))return meta(v,'unsupported-search-value');
+      if(v.redacted===true)return legacyMeta(v);
+      if(v.__duplicate_body__===true)return {__duplicate_body__:true,...(typeof v.fingerprint==='string'&&/^fnv1a(?:32:|-)[0-9a-f]{8}(?:-\d{1,12})?$/.test(v.fingerprint)?{fingerprint:v.fingerprint}:{})};
+      if(v.sizeLimited===true){const out={sizeLimited:true};if(safeCount(v.count))out.count=v.count;if(safeCount(v.chars))out.chars=v.chars;if(Array.isArray(v.items))out.items=visit(v.items,k,depth+1);return out;}
+      const out={};let fields=0;
+      for(const [key,x] of Object.entries(v)){if(fields++>=512||remaining<=0){out.__sizeLimited__=true;break;}if(!safeKey(key)){out.__privateKeysOmitted__=true;continue;}
+        if(key==='_inspectorPrivacy'){if(x?.policy==='typesense-metadata-only'&&x.redacted===true)out[key]={redacted:true,policy:x.policy,...(x.parseFailed===true?{parseFailed:true}:{})};continue;}
+        if(key==='filter_by'){
+          out[key]=typeof x==='string'?safeFilter(x):visit(x,key,depth+1);
+          const match=typeof x==='string'?/character_id:\s*[!=]?\[([^\]]*)\]/i.exec(x):null;
+          if(match)out.requestedCharacterIds=(match[1].match(/\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b/gi)||[]).length;
+          if(typeof x==='string'&&x.length<=300000&&out[key]==='[REDACTED]'&&!x.includes('[REDACTED]')){
+            const clauses=splitFilter(x);const evidence=[];
+            if(clauses)for(const clause of clauses){const field=/^\s*([A-Za-z][\w]{0,79})\s*:/.exec(clause)?.[1];if(!field)continue;const safe=safeFilter(clause);evidence.push({field,value:typeof safe==='string'?safe:'[REDACTED]'});}
+            if(evidence.length)out.filterClauseEvidence=evidence;
+          }
+          continue;
+        }
+        // Preserve public hit metadata, but do not leak arbitrary highlights or
+        // private creator/account values via nested unreviewed documents.
+        if(key==='highlight'||key==='highlights'){out[key]=obj(x)&&x.redacted===true?legacyMeta(x):meta(x,'search-highlight');continue;}
+        if(key==='filterClauseEvidence'&&Array.isArray(x)){out[key]=x.slice(0,100).filter(c=>obj(c)&&/^[A-Za-z][\w]{0,79}$/.test(c.field||'')).map(c=>({field:c.field,value:typeof c.value==='string'&&c.value.startsWith(c.field+':')?safeFilter(c.value):'[REDACTED]'}));continue;}
+        if(key==='request_params'||SEARCH_STRUCT.has(key)||SEARCH_FIELDS.has(key)||SEARCH_DOC.has(key)||key==='q'||key==='__sizeLimited__'||key==='__privateKeysOmitted__'||secret(key)||personal(key))out[key]=visit(x,key,depth+1);
+        else if(x==null||typeof x==='boolean'||typeof x==='number')out[key]=visit(x,key,depth+1);
+        else out[key]=obj(x)&&x.redacted===true?legacyMeta(x):meta(x,'unclassified-search-field');
+      }
+      return out;
+    }
+    return visit(value);
+  }
+  function route(url){
+    try{const u=new URL(String(url||''));if(searchUrl(u))return 'typesense';if(u.origin!=='https://prod.nd-api.com'||u.username||u.password)return null;
+      const path=decodeURIComponent(u.pathname).replace(/\/$/,'');
+      if(/^\/(?:v2\/)?users\/settings$/.test(path))return 'settings';
+      if(path==='/users/favorites/characters/check')return 'favorites-check';
+      if(path==='/users/favorites/characters')return 'favorites-list';
+      if(/^\/users\/favorite-collections(?:\/(?:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|\[(?:UUID|ID)-[1-9]\d{0,8}\]))?(?:\/characters)?$/i.test(path))return 'collections';
+    }catch(_){}return null;
+  }
+  function meta(v,kind){const out={redacted:true,kind};if(typeof v==='string')out.chars=v.length;else if(Array.isArray(v))out.count=v.length;return out;}
+  function legacyMeta(v){const out={redacted:true};if(typeof v.kind==='string'&&/^[a-z][a-z0-9-]{0,60}$/.test(v.kind))out.kind=v.kind;for(const k of ['chars','count','keyCount'])if(safeCount(v[k]))out[k]=v[k];if(typeof v.fingerprint==='string'&&/^fnv1a(?:32:|-)[0-9a-f]{8}(?:-\d{1,12})?$/.test(v.fingerprint))out.fingerprint=v.fingerprint;return out;}
+  function project(value,kind){
+    if(kind==='typesense')return searchProject(value);
+    if(value==null)return value;
+    if(typeof value==='string'){try{value=JSON.parse(value);}catch(_){return meta(value,'unparsed-settings-body');}}
+    if(!obj(value)&&!Array.isArray(value))return meta(value,'unexpected-settings-body');
+    // A bounded body budget, not a privacy redaction. A shortened list is never
+    // presented as an exact list. Existing historical redaction stays explicit.
+    let remaining=16000;
+    function visit(v,k='',depth=0,context='root'){
+      const n=keyName(k);
+      if(depth>8||remaining--<=0)return {sizeLimited:true};
+      if(/^(?:sessioncount|sessions|sessiondurationms|sessionwallms|cumulativesessionwallms)$/.test(n)&&typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=1e12)return v;
+      if(secret(k)||personal(k)||textPrivate(k)){
+        if(v==='[REDACTED]')return v;
+        if(obj(v)&&v.redacted===true){const out=legacyMeta(v);delete out.fingerprint;return out;}
+        return meta(v,'private-field');
+      }
+      if(v==null||typeof v==='boolean'||(typeof v==='number'&&Number.isFinite(v)))return v;
+      if(typeof v==='string'){
+        if(/^\[REDACTED(?:_[A-Z]+)?\]$/.test(v))return v;
+        if(((resourceFields.has(n)&&(n!=='ids'||kind==='favorites-check'||context==='resource'))||(['id','data','items','characters','collections',''].includes(n)&&context==='resource')||(['lastkey','cursor','before','after'].includes(n)))&&ident(v))return v;
+        if(enumFields.has(n)&&safeEnum(v))return v;
+        return meta(v,'unclassified-text');
+      }
+      if(Array.isArray(v)){
+        const cap=resourceFields.has(n)?5000:2000;const items=[];
+        for(let i=0;i<v.length&&i<cap&&remaining>0;i++)items.push(visit(v[i],k,depth+1,kind==='collections'||kind==='favorites-list'?'resource':context));
+        return items.length===v.length?items:{sizeLimited:true,count:v.length,items};
+      }
+      if(!obj(v))return {redacted:true,kind:'unsupported-value'};
+      if(v.__duplicate_body__===true){const out={__duplicate_body__:true};if(typeof v.fingerprint==='string'&&/^fnv1a(?:32:|-)[0-9a-f]{8}(?:-\d{1,12})?$/.test(v.fingerprint))out.fingerprint=v.fingerprint;return out;}
+      if(v.redacted===true)return legacyMeta(v);
+      if(v.__truncated__===true)return {sizeLimited:true,legacyTruncation:true};
+      if(v.sizeLimited===true){const out={sizeLimited:true};if(safeCount(v.count))out.count=v.count;if(Array.isArray(v.items)){const items=[];for(const x of v.items){if(remaining<=0||items.length>=5000)break;items.push(visit(x,k,depth+1,context));}out.items=items;}if(v.legacyTruncation===true)out.legacyTruncation=true;return out;}
+      const out={};let fields=0;
+      for(const [field,item] of Object.entries(v)){
+        if(fields++>=256||remaining<=0){out.__sizeLimited__=true;break;}
+        if(!safeKey(field)){out.__privateKeysOmitted__=true;continue;}
+        if(field==='_inspectorPrivacy'){
+          // Keep only recognized legacy metadata. Never imply old values were recovered.
+          if(item?.redacted===true&&item.policy==='user-settings-metadata-only')out[field]={redacted:true,policy:item.policy,...(safeCount(item.keyCount)?{keyCount:item.keyCount}:{})};
+          continue;
+        }
+        if(field==='__sizeLimited__'){if(item===true)out[field]=true;continue;}
+        const childContext=kind==='collections'||kind==='favorites-list'?((field==='data'||field==='items'||field==='collections'||field==='characters')?'resource':context):context;
+        out[field]=visit(item,field,depth+1,childContext);
+      }
+      return out;
+    }
+    // Error responses can contain arbitrary free text; same restrictive string rules.
+    return visit(value,'',0,(kind==='collections'||kind==='favorites-list')?'resource':'root');
+  }
+  function sanitizeEvent(event,sanitize){
+    if(event?.type!=='network')return sanitize(event);
+    const kind=route(event.finalUrl||event.responseUrl||event.requestedUrl||event.url);
+    if(!kind)return sanitize(event);
+    const {body,requestBody,signals,...rest}=event;
+    const safe=sanitize(rest);
+    if(Object.hasOwn(event,'body'))safe.body=project(body,kind);
+    if(Object.hasOwn(event,'requestBody'))safe.requestBody=project(requestBody,kind);
+    // Legacy signal lists can duplicate unfiltered values. The retained bodies
+    // themselves are the source of technical evidence for these endpoints.
+    return safe;
+  }
+  function count(v){return Array.isArray(v)?v.length:safeCount(v?.count)?v.count:null;}
+  function pagination(url,key,value){
+    if(searchUrl(url))return publicSearchKey(url,key,value)||(key==='use_cache'&&/^(?:true|false|0|1)$/.test(value));
+    if(url.origin!=='https://prod.nd-api.com'||url.username||url.password)return false;
+    if(!/^\/(?:v2\/)?(?:users\/(?:favorites\/characters|favorite-collections)(?:\/|$)|characters(?:\/|$)|conversations(?:\/|$)|lorebooks(?:\/|$)|rulebooks(?:\/|$))/.test(url.pathname))return false;
+    if(/^(?:page|limit|offset|per_page|page_size|pageSize|skip|count|size)$/.test(key))return /^\d{1,8}$/.test(value);
+    if(/^(?:before|after|last_id|next_id|lastId|nextId|cursor)$/.test(key))return ident(value);
+    return false;
+  }
+  function technicalArray(k,v){const n=keyName(k);if(!['tags','selectedtags','translatedlanguages','languages','selectedlanguages','features','featureswithsfwlorebooks','reportstype'].includes(n))return null;const capped=obj(v)&&v.sizeLimited===true&&safeCount(v.count)&&Array.isArray(v.items)&&v.count>=v.items.length;const source=capped?v.items:v;if(!Array.isArray(source))return null;const items=source.slice(0,5000).map(x=>safeEnum(x)?x:typeof x==='number'&&Number.isFinite(x)?x:'[REDACTED]');return capped||items.length!==source.length?{sizeLimited:true,count:capped?v.count:source.length,items}:items;}
+  // Token quantities and context limits are metrics, not authentication tokens.
+  function tokenMetrics(v){const out={};if(!obj(v))return out;for(const k of ['token_count','tokenCount','num_tokens','prompt_tokens','completion_tokens','total_tokens','input_tokens','output_tokens','cached_tokens','context_length','context_limit','context_tokens','max_context_tokens','max_input_tokens','max_output_tokens','max_new_tokens'])if(safeCount(v[k]))out[k]=v[k];return out;}
+  function generationMetrics(v){const out=tokenMetrics(v);if(obj(v?.usage)){const usage=tokenMetrics(v.usage);if(Object.keys(usage).length)out.usage=usage;}return out;}
+  return Object.freeze({route,project,sanitizeEvent,count,pagination,technicalMetric,publicSearchKey,technicalArray,tokenMetrics,generationMetrics});
+})();
+
+const PRIVATE_IDENTIFIER_KEY_RE = /^(?:x)?(?:guestuserid|guestid|userid|visitorid|deviceid|clientid|anonymousid|anonid|installationid|installid|fingerprintid)$/;
   function isPrivateIdentifierKey(k) { return PRIVATE_IDENTIFIER_KEY_RE.test(String(k || '').replace(/[-_]/g, '').toLowerCase()); }
   const PRIVATE_IDENTIFIER_VALUE_RE = /((?:[\"']?(?:x[-_])?(?:guest[-_]?user[-_]?id|guest[-_]?id|user[-_]?id|visitor[-_]?id|device[-_]?id|client[-_]?id|anon(?:ymous)?[-_]?id|install(?:ation)?[-_]?id|fingerprint[-_]?id)[\"']?)\s*[:=]\s*[\"']?)([A-Za-z0-9._~+/=-]+)/gi;
   const SECRET_KEY_RE = /(authorization|cookie|set-cookie|password|passwd|secret|access[_-]?token|refresh[_-]?token|id[_-]?token|session|jwt|csrf|xsrf|api[_-]?key|client[_-]?secret|p?_?psid|credential)/i;
   function isSecretKey(k) {
-    if (/^(?:typesenseSearchKey|x-typesense-api-key)$/i.test(String(k || ''))) return true;
+    if (/^(?:typesenseSearchKey|x-typesense-api-key|authInvalidToken)$/i.test(String(k || ''))) return true;
+  if (/^(?:token|authtoken|bearertoken|auth|bearer|frontendsign|signature|signingkey|privatekey|otp|verificationcode|accountid|accountuuid|email|emailaddress|phonenumber|passwordconfirmation)$/i.test(String(k||'').replace(/[-_]/g,''))) return true;
     return SECRET_KEY_RE.test(k) || isPrivateIdentifierKey(k);
   }
   const JWT_RE = /\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\b/g;
@@ -347,7 +540,7 @@ const INSPECTOR_SAFE_WORKER_QUERY = new Set([
 ]);
 function inspectorSafeUrl(value) {
   const source = String(value || '');
-  if (!source || (!source.includes('?') && !source.includes('#') && !/^https?:\/\/[^/]+\/[^?#]*(?:[0-9a-f]{20,}|[0-9]{8,}|@)/i.test(source))) return source;
+  if (!source || (!source.includes('?') && !source.includes('#') && !/^https?:\/\/[^/]*@/i.test(source) && !/^https?:\/\/[^/]+\/[^?#]*(?:[0-9a-f]{20,}|[0-9]{8,}|@)/i.test(source))) return source;
   try {
     const absolute = /^https?:\/\//i.test(source);
     const url = new URL(source, 'https://spicychat.ai');
@@ -358,9 +551,9 @@ function inspectorSafeUrl(value) {
       const key = /^[a-z][a-z0-9_.-]{0,48}$/i.test(name) ? name : 'parameter';
       if (seen.has(key)) continue;
       seen.add(key);
-      const safeValue = INSPECTOR_SAFE_WORKER_QUERY.has(key) && /^[01]$/.test(originalValue)
+      const safeValue = (INSPECTOR_SAFE_WORKER_QUERY.has(key) && /^[01]$/.test(originalValue)) || (absolute && SCI_NATIVE_SETTINGS.pagination(url,key,originalValue))
         ? originalValue : '[REDACTED]';
-      query.push(`${key}=${safeValue}`);
+      query.push(`${key}=${safeValue==='[REDACTED]'?safeValue:encodeURIComponent(safeValue)}`);
     }
     let path = url.pathname;
     if (absolute && !/(?:^|\.)(?:spicychat\.ai|nd-api\.com)$/i.test(url.hostname)) {
@@ -406,7 +599,7 @@ function inspectorRedactUrlsInText(value) {
     if (Array.isArray(value)) return value.slice(0, 600).map(v => sanitize(v, depth + 1));
     if (typeof value === 'object') {
       const out = {};
-      for (const [k, v] of Object.entries(value).slice(0, 1200)) if(!/sct_install_[A-Za-z0-9_-]{43}/.test(k)) out[k] = isSecretKey(k) ? '[REDACTED]' : (/^(?:locationHash|urlHash|fragment)$/i.test(k) || (k==='hash' && typeof v==='string' && v.startsWith('#'))) ? '[REDACTED_FRAGMENT]' : /^(?:search|queryString)$/i.test(k) && typeof v === 'string' ? inspectorSafeUrl(v) : sanitize(v, depth + 1);
+      for (const [k, v] of Object.entries(value).slice(0, 1200)) if(!/sct_install_[A-Za-z0-9_-]{43}/.test(k)) out[k] = isSecretKey(k) && !SCI_NATIVE_SETTINGS.technicalMetric(k,v) ? '[REDACTED]' : (/^(?:locationHash|urlHash|fragment)$/i.test(k) || (k==='hash' && typeof v==='string' && v.startsWith('#'))) ? '[REDACTED_FRAGMENT]' : /^(?:search|queryString)$/i.test(k) && typeof v === 'string' ? inspectorSafeUrl(v) : sanitize(v, depth + 1);
       return out;
     }
     return String(value);
@@ -459,9 +652,9 @@ function inspectorRedactUrlsInText(value) {
             if(Object.keys(t).length)out.currentExportTimings=t;
           }
         }
-        else if (isSecretKey(k)) out[k] = '[REDACTED]';
-        else if (k==='routePerformanceScope') {let reason=null;out[k]=globalThis.SCIQolScope?.routeScope(v,qolRouteDocumentGroup,r=>{reason=r;})??null;if(out[k]===null)out.routePerformanceRejection=reason||'scope-unavailable';}
-        else if(k==='routePerformanceRejection') continue; // receiver-generated reason only
+        else if (isSecretKey(k) && !SCI_NATIVE_SETTINGS.technicalMetric(k,v)) out[k] = '[REDACTED]';
+        else if (k==='routePerformanceScope') {let reason=null,detail=null;out[k]=globalThis.SCIQolScope?.routeScope(v,qolRouteDocumentGroup,(r,d)=>{reason=r;detail=d;})??null;if(out[k]===null){out.routePerformanceRejection=reason||'scope-unavailable';if(detail)out.routePerformanceRejectionDetail=detail;}}
+        else if(k==='routePerformanceRejection'||k==='routePerformanceRejectionDetail') continue; // receiver-generated reason only
         else if (QOL_PRIVATE_FIELD_RE.test(k)) out[k] = privateTraceSummary(v);
         else out[k] = sanitizeQolTrace(v, depth + 1);
       }
@@ -844,7 +1037,7 @@ function inspectorRedactUrlsInText(value) {
       const prepared = privacySafeStateSnapshot(event);
       const payload = { ...prepared, ts: prepared.ts || Date.now(), pageId: PAGE_ID, pageUrl, ...(PAGE_ROLE ? { pageRole: PAGE_ROLE } : {}) };
       if (!payload.url) payload.url = pageUrl;
-      queuePayload(sanitize(payload));
+      queuePayload(SCI_NATIVE_SETTINGS.sanitizeEvent(payload,sanitize));
     } catch (_) {} finally {
       if(measure){const elapsed=Math.max(0,performance.now()-sampleStarted);emitSampleCalls++;emitSampleWallMs+=elapsed;emitSampleMaxMs=Math.max(emitSampleMaxMs,elapsed);}
     }
@@ -3647,7 +3840,7 @@ function quotaGenerationMetadata(v){
           return;
         }
         if(rawMarker.schema==='counter-event-v1'||e.data.type==='counter-event-v1'){
-          const actions=['confirmed','send-check','send-attempt','send-result','visibility-change','scheduler-heartbeat','driver-start','reload','recovery-notice','reload-dispatched','cooldown-restored','limit','retry','recovery-complete','reload-ready','manual-intervention','network-429-unattributed','recovered','retry-deferred','maintenance-reload','generation-result','response-timeout'];
+          const actions=['driver-performance-sample','confirmed','send-check','send-attempt','send-result','visibility-change','scheduler-heartbeat','driver-start','reload','recovery-notice','reload-dispatched','cooldown-restored','limit','retry','recovery-complete','reload-ready','manual-intervention','network-429-unattributed','recovered','retry-deferred','maintenance-reload','generation-result','response-timeout'];
           if(!actions.includes(rawAction)){driverLink.invalidMarkers++;return;}
           if(rawAction==='scheduler-heartbeat'){noteDriverHeartbeat('scheduler',{role:'counter'});return;}
           const data={};for(const k of ['at','number','lastConfirmedNumber','pendingNumber','cooldownDeadline','retryCount','httpStatus']){const n=safeResearchCount(rawMarker[k]);if(n!==null)data[k]=n;}
@@ -3656,8 +3849,9 @@ function quotaGenerationMetadata(v){
           if(typeof rawMarker.userAiPaired==='boolean')data.userAiPaired=rawMarker.userAiPaired;
           if(['inspector-not-recording','inspector-not-ready','inspector-unavailable','browser-unavailable','browser-not-ready','account-not-verified','profile-unavailable','counter-tab-unavailable','rate-limit-cooldown-expired','native-network-429','persisted-hold','first-exact-reply-after-429','post-reload-history-ready'].includes(rawMarker.reason))data.reason=rawMarker.reason;
           if(['free','get-a-taste','true-supporter','all-in','unknown'].includes(rawMarker.tier))data.tier=rawMarker.tier;
+          if(rawAction==='driver-performance-sample'){const sample=globalThis.SCICounterSample?.sample(rawMarker);if(sample)data.performanceEvidence=sample;}
           const canonical={'send-attempt':'counter-send','confirmed':'counter-confirmed'}[rawAction]||rawAction;
-          emit({type:'driver',subtype:canonical,action:rawAction,role:'counter',phase:'event',driverNumber:data.number??null,counterEvidence:data,interaction:interactionState()});return;
+          emit({type:'driver',subtype:canonical,action:rawAction,role:'counter',phase:'event',driverNumber:data.number??null,...(rawAction==='driver-performance-sample'&&typeof rawMarker.page==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(rawMarker.page)?{driverPath:rawMarker.page}:{}),counterEvidence:data,interaction:interactionState()});return;
         }
         const m = sanitize(rawMarker);
         const action = String(m.action || m.subtype || 'action').slice(0, 120);
@@ -3673,6 +3867,7 @@ function quotaGenerationMetadata(v){
           if(Number.isSafeInteger(counterWire.observedAt)&&counterWire.observedAt>=946684800000&&counterWire.observedAt<=4102444800000)counterEvidence.at=counterWire.observedAt;
           if(typeof counterWire.eventId==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(counterWire.eventId)&&counterWire.eventId===m.target)counterEvidence.markerRef=counterWire.eventId;
           if(m.label==='post-reload-history-ready')counterEvidence.reason=m.label;
+          if(action==='driver-performance-sample'){const sample=globalThis.SCICounterSample?.sample(rawMarker.counterTelemetry);if(sample)counterEvidence.performanceEvidence=sample;}
         }
         emit({
           type: 'driver',
