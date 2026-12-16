@@ -6,8 +6,8 @@
   const PAGE_ID = script?.dataset?.sciPageId || 'unknown';
   let historicalResearchEnabled=script?.dataset?.sciHistoricalResearch!=='off';
   const SOURCE = 'SPICYCHAT_INSPECTOR_BRIDGE';
-  const BRIDGE_VERSION = '0.1.36';
-  const BRIDGE_BUILD = 'sci-bridge-0.1.36-source-v1';
+  const BRIDGE_VERSION = '0.1.37';
+  const BRIDGE_BUILD = 'sci-bridge-0.1.37-source-v1';
   const MAX_BODY = 200000;
   const PREVIEW_BODY = 14000;
   let requestSeq = 0;
@@ -105,7 +105,7 @@ const SCI_NATIVE_SETTINGS = (() => {
   function publicSearchKey(u,k,v){if(!searchUrl(u)||String(k).toLowerCase()!=='x-typesense-api-key'||typeof v!=='string'||!/^[A-Za-z0-9+/=]{184}$/.test(v))return false;if(v===matchedPublicKey)return true;if(sha256Ascii(v)!==SEARCH_KEY_SHA)return false;matchedPublicKey=v;return true;}
   // Only typed metrics, never session IDs or raw tokens. This also protects against
   // a malicious string or object placed under a normally harmless counter name.
-  function technicalMetric(k,v){const n=keyName(k);return /^(?:sessioncount|sessions|sessiondurationms|sessionwallms|currentsessionwallms|cumulativesessionwallms|sessionelapsedms|sessionstartat|sessionstartedat|sessionendedat|sessionerrors|sessionretries|sessionmessages|sessionpages|authinvalidtoken|authinvalidtokencount|tokenexpired|tokenexpiryms|tokenexpiresat)$/.test(n)&&(typeof v==='boolean'||(typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=1e15));}
+  function technicalMetric(k,v){const n=keyName(k);if(n==='invalidtokenattribution')return obj(v)&&Object.keys(v).length<=16&&Object.entries(v).every(([k,x])=>['qol','spicychat-native','unknown-mixed','other-extension','third-party','inspector-self','test-driver','browser','unknown','native'].includes(k)&&safeCount(x));if(n==='invalidtoken401s')return safeCount(v);return /^(?:sessioncount|sessions|sessiondurationms|sessionwallms|currentsessionwallms|cumulativesessionwallms|sessionelapsedms|sessionstartat|sessionstartedat|sessionendedat|sessionerrors|sessionretries|sessionmessages|sessionpages|authinvalidtoken|authinvalidtokencount|tokenexpired|tokenexpiryms|tokenexpiresat)$/.test(n)&&(typeof v==='boolean'||(typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=1e15));}
   const SEARCH_FIELDS=new Set('query_by include_fields exclude_fields highlight_fields highlight_full_fields facet_by sort_by collection group_by group_limit text_match_type prefix infix typo_tokens_threshold drop_tokens_threshold num_typos filter_curated_hits facet_strategy exhaustive_search enable_highlight_v1 search_cutoff_ms max_facet_values page per_page limit offset use_cache search_time_ms search_cutoff found out_of count searchCount resultCount requestedCharacterIds filterPresent filterClauseNames text_match text_match_info vector_distance geo_distance_meters matched_tokens field field_name value count total_values min max avg sum'.split(' '));
   const SEARCH_STRUCT=new Set('searches results hits document facet_counts counts stats request_params text_match_info highlight highlights filterClauseNames features features_with_sfw_lorebooks tags items'.split(' '));
   const SEARCH_DOC=new Set('character_id id application_ids avatar_is_blurred avatar_is_nsfw avatar_url createdAt updatedAt definition_visible features features_with_sfw_lorebooks group_addable group_size_category has_lorebooks has_sfw_lorebooks has_private_lorebook has_rulebook is_nsfw lora_status name num_messages num_messages_24h rating_score rating_count tags title token_count type visibility language sub_characters_count definition_size_category voice_id'.split(' '));

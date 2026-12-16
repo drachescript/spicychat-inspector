@@ -1,8 +1,8 @@
 (() => {
   // Static source stamp: never call the runtime manifest API from an injected
   // page script. The runtime API can disappear after a hot extension reload.
-  const INSPECTOR_VERSION = '0.1.36';
-  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.36-source-v1';
+  const INSPECTOR_VERSION = '0.1.37';
+  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.37-source-v1';
   const PAGE_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   // The main collector and the additive Driver-support probe are two IIFEs in
   // the same content-script world. Link their shutdowns by this *instance-local*
@@ -358,7 +358,7 @@ const SCI_NATIVE_SETTINGS = (() => {
   function publicSearchKey(u,k,v){if(!searchUrl(u)||String(k).toLowerCase()!=='x-typesense-api-key'||typeof v!=='string'||!/^[A-Za-z0-9+/=]{184}$/.test(v))return false;if(v===matchedPublicKey)return true;if(sha256Ascii(v)!==SEARCH_KEY_SHA)return false;matchedPublicKey=v;return true;}
   // Only typed metrics, never session IDs or raw tokens. This also protects against
   // a malicious string or object placed under a normally harmless counter name.
-  function technicalMetric(k,v){const n=keyName(k);return /^(?:sessioncount|sessions|sessiondurationms|sessionwallms|currentsessionwallms|cumulativesessionwallms|sessionelapsedms|sessionstartat|sessionstartedat|sessionendedat|sessionerrors|sessionretries|sessionmessages|sessionpages|authinvalidtoken|authinvalidtokencount|tokenexpired|tokenexpiryms|tokenexpiresat)$/.test(n)&&(typeof v==='boolean'||(typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=1e15));}
+  function technicalMetric(k,v){const n=keyName(k);if(n==='invalidtokenattribution')return obj(v)&&Object.keys(v).length<=16&&Object.entries(v).every(([k,x])=>['qol','spicychat-native','unknown-mixed','other-extension','third-party','inspector-self','test-driver','browser','unknown','native'].includes(k)&&safeCount(x));if(n==='invalidtoken401s')return safeCount(v);return /^(?:sessioncount|sessions|sessiondurationms|sessionwallms|currentsessionwallms|cumulativesessionwallms|sessionelapsedms|sessionstartat|sessionstartedat|sessionendedat|sessionerrors|sessionretries|sessionmessages|sessionpages|authinvalidtoken|authinvalidtokencount|tokenexpired|tokenexpiryms|tokenexpiresat)$/.test(n)&&(typeof v==='boolean'||(typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=1e15));}
   const SEARCH_FIELDS=new Set('query_by include_fields exclude_fields highlight_fields highlight_full_fields facet_by sort_by collection group_by group_limit text_match_type prefix infix typo_tokens_threshold drop_tokens_threshold num_typos filter_curated_hits facet_strategy exhaustive_search enable_highlight_v1 search_cutoff_ms max_facet_values page per_page limit offset use_cache search_time_ms search_cutoff found out_of count searchCount resultCount requestedCharacterIds filterPresent filterClauseNames text_match text_match_info vector_distance geo_distance_meters matched_tokens field field_name value count total_values min max avg sum'.split(' '));
   const SEARCH_STRUCT=new Set('searches results hits document facet_counts counts stats request_params text_match_info highlight highlights filterClauseNames features features_with_sfw_lorebooks tags items'.split(' '));
   const SEARCH_DOC=new Set('character_id id application_ids avatar_is_blurred avatar_is_nsfw avatar_url createdAt updatedAt definition_visible features features_with_sfw_lorebooks group_addable group_size_category has_lorebooks has_sfw_lorebooks has_private_lorebook has_rulebook is_nsfw lora_status name num_messages num_messages_24h rating_score rating_count tags title token_count type visibility language sub_characters_count definition_size_category voice_id'.split(' '));
@@ -1505,16 +1505,49 @@ function quotaGenerationMetadata(v){
     emit({type:'research',subtype:'account-profile-role-observed',observedRoles,subscriptionMetadataPresent:u.subscription!=null,source:'native-profile-response',observedTier:nativeLabel,resolvedTier:resolved.tier,tierEvidence:resolved.evidence});
   }
   let lastLoreForm=null, lastLoreSave=null, loreFormEpoch=0, lastLoreWitness='', loreRoute='';
+  // Bounded structural witness, independent of whether an import job is open.
+  // Aggregate before generic mutation sampling; never read input values or chip text.
+  let loreEditorRoute='', loreEditorSig='', loreEditorKnown=new WeakSet(), loreEditorCounts=null, loreEditorForm=null, loreEditorEpoch=0;
+  const loreChurnKeys=['toolsAdded','toolsRemoved','expansionClassWrites','nodeLimitOmitted','recordLimitOmitted'];
+  function resetLoreEditor(){loreEditorRoute='';loreEditorSig='';loreEditorKnown=new WeakSet();loreEditorCounts=null;loreEditorForm=null;}
+  function loreEditorScope(){
+    if(!loreImportContext()){if(loreEditorRoute)resetLoreEditor();return false;}
+    if(loreEditorRoute!==location.pathname){resetLoreEditor();loreEditorRoute=location.pathname;}
+    if(!loreEditorCounts)loreEditorCounts={visible:Object.fromEntries(loreChurnKeys.map(k=>[k,0])),hidden:Object.fromEntries(loreChurnKeys.map(k=>[k,0]))};
+    return true;
+  }
+  function loreEditorMutation(m,b){
+    if(m.type==='attributes'&&m.attributeName==='class'&&m.target.nodeType===1){
+      if(m.target.classList.contains('ds-lorebook-content-expanded'))loreEditorKnown.add(m.target);
+      if(loreEditorKnown.has(m.target))b.expansionClassWrites++;
+    }else if(m.type==='childList'){
+      for(const [nodes,key] of [[m.addedNodes,'toolsAdded'],[m.removedNodes,'toolsRemoved']]){
+        const n=nodes.length;b.nodeLimitOmitted+=Math.max(0,n-16);
+        for(let i=0;i<Math.min(n,16);i++){const el=nodes[i];if(el.nodeType===1&&el.classList.contains('ds-creation-bulk-tools'))b[key]++;}
+      }
+    }
+  }
+  function loreEditorWitness(trigger,form,save,jobPresent){
+    if(!loreEditorScope())return;
+    const expanded=form?.closest('.ds-lorebook-content-expanded')||form?.querySelector('.ds-lorebook-content-expanded');
+    if(expanded)loreEditorKnown.add(expanded);
+    if(form!==loreEditorForm){if(form)loreEditorEpoch++;loreEditorForm=form;}
+    const state={editorEpoch:loreEditorEpoch,formPresent:!!form,submitPresent:!!save,toolsPresent:!!form?.querySelector('.ds-creation-bulk-tools'),expanded:!!expanded,jobPresent,hidden:document.hidden===true,focused:document.hasFocus(),qolHiddenPaused:document.documentElement.classList.contains('ds-qol-hidden-tab-paused')};
+    const sig=JSON.stringify(state),counts=loreEditorCounts;
+    const churn=Object.values(counts).some(b=>Object.values(b).some(Boolean));
+    if(sig===loreEditorSig&&!churn)return;
+    loreEditorSig=sig;loreEditorCounts=null;
+    emit({type:'research',subtype:'lorebook-editor-lifecycle',trigger,...state,churn:counts});
+  }
   function loreImportContext() {
-    return /^\/(?:[a-z]{2}\/)?lorebook\/edit\/[^/]+\/entries\/?$/i.test(location.pathname);
+    return /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?lorebook\/edit\/[^/]+\/entries\/?$/i.test(location.pathname);
   }
   function loreFormWitness(trigger, clickedSave=null) {
     if(!settings?.recording||extensionContextInvalidated||isQolWorkerPage())return;
-    if(!loreImportContext()) {lastLoreForm=null;lastLoreSave=null;lastLoreWitness='';loreRoute='';return;}
+    if(!loreImportContext()) {resetLoreEditor();lastLoreForm=null;lastLoreSave=null;lastLoreWitness='';loreRoute='';return;}
     if(loreRoute!==location.pathname){lastLoreForm=null;lastLoreSave=null;lastLoreWitness='';loreRoute=location.pathname;}
     const job=document.getElementById('ds-lorebook-import-job');
-    if(!job){lastLoreForm=null;lastLoreSave=null;lastLoreWitness='';return;}
-    const summary=String(job.querySelector('[data-role="import-summary"]')?.textContent||'').slice(0,1500);
+    const summary=String(job?.querySelector('[data-role="import-summary"]')?.textContent||'').slice(0,1500);
     const match=/(\d+)\s*\/\s*(\d+)\s+processed\s*·\s*(\d+)\s+created\s*·\s*(\d+)\s+skipped[^\n]*?·\s*(\d+)\s+remaining/i.exec(summary);
     const counts=match?{processed:+match[1],total:+match[2],created:+match[3],skipped:+match[4],remaining:+match[5]}:null;
     // The final 'Last interruption' line is historical, not the current status.
@@ -1527,15 +1560,21 @@ function quotaGenerationMetadata(v){
     // Native modal observed in saved HTML: name/content controls and aria-label Save.
     // Scope Save to the same bounded ancestor, never read any field value.
     const names=document.querySelectorAll('input[name="name"]');
-    let form=null,save=null;
+    let form=null,save=null,structuralForm=null;
     for(let i=0;i<Math.min(names.length,4);i++){
       let p=names[i].parentElement;
       for(let depth=0;p&&p!==document.body&&depth<9;depth++,p=p.parentElement){
         if(!p.querySelector('textarea[name="content"]'))continue;
-        const b=p.querySelector('button[aria-label="Save"]');if(b){form=p;save=b;break;}
+        if(!structuralForm)structuralForm=p;
+        const b=p.querySelector('button[aria-label="Save"],button[aria-label="Update"]');if(b){form=p;save=b;break;}
       }
       if(form)break;
     }
+    // Sample editor state even outside imports. Prefer native dialog scope if present.
+    const editorBase=form||structuralForm;
+    const editor=editorBase?.closest('[role="dialog"],[aria-modal="true"]')||editorBase;
+    loreEditorWitness(trigger,editor,save,!!job);
+    if(!job){lastLoreForm=null;lastLoreSave=null;lastLoreWitness='';return;}
     const replaced=!!(lastLoreForm&&form&&(lastLoreForm!==form||lastLoreSave!==save));
     const removed=!!(lastLoreForm&&!form);
     if(form&&(!lastLoreForm||replaced))loreFormEpoch++;
@@ -1598,8 +1637,11 @@ function quotaGenerationMetadata(v){
           requestFingerprint: event.requestFingerprint || req.requestFingerprint || null,
           initiator: event.initiator || req.initiator || null
         };
+        // Same retained network event, before background endpoint filtering.
+        const tk=toolkitCaps?.present?toolkitStats?.generation(combined):null;if(tk)combined.toolkitGenerationEvidence=tk;
         emit(combined);
       } else {
+        const tk=toolkitCaps?.present?toolkitStats?.generation(event):null;if(tk)event={...event,toolkitGenerationEvidence:tk};
         emit(event);
       }
       return true;
@@ -1854,12 +1896,14 @@ function quotaGenerationMetadata(v){
       windowFocused = true;
       noteActivity('window-focus');
       emit({ type: 'lifecycle', subtype: 'window-focus', interaction: interactionState() });
+      if(loreImportContext())loreFormWitness('window-focus');
     }, false);
     window.addEventListener('blur', e => {
       if (e.target !== window) return;
       if(nativeNavPending)finishNativeNav('intervening-input',false);
       windowFocused = false;
       emit({ type: 'lifecycle', subtype: 'window-blur', interaction: interactionState() });
+      if(loreImportContext())loreFormWitness('window-blur');
     }, false);
 
     document.addEventListener('visibilitychange', () => {
@@ -1875,7 +1919,7 @@ function quotaGenerationMetadata(v){
     }, {capture:true,passive:true});
     document.addEventListener('click', e => {
       if(!settings?.recording||!loreImportContext())return;
-      const save=e.target?.closest?.('button[aria-label="Save"]');
+      const save=e.target?.closest?.('button[aria-label="Save"],button[aria-label="Update"]');
       if(save)loreFormWitness('save-click',save);
     }, {capture:true,passive:true});
 
@@ -2166,6 +2210,7 @@ function quotaGenerationMetadata(v){
       } else {
         samplePagePressure(reason, { ...activeMeta, actualDelayMs, coalescedGenerations });
       }
+      if(latenessMs<=GENERATION_FOLLOWUP_MAX_LATENESS_MS){const tk=pendingGenerationRenders.get(activeMeta?.relatedRequestId);if(tk?.route===location.pathname)toolkitExactReply(tk.replyId,reason,tk.requestId);}
       if (delayMs === GENERATION_RENDER_WINDOW_MS && activeMeta?.relatedRequestId) {
         const pending=pendingGenerationRenders.get(activeMeta.relatedRequestId);
         if (pending) {
@@ -2263,6 +2308,7 @@ function quotaGenerationMetadata(v){
         if (/^[a-zA-Z0-9_-]{8,90}$/.test(String(message.prev_id || ''))) precedingId = String(message.prev_id);
       }
     } catch (_) {}
+    toolkitExactReply(replyId,'generation-response',requestId);
     const replyPresentAtResponse = !!(replyId && isNormalChatRoute() && document.getElementById(`message-${replyId}`));
     const pending = { requestId, responseTs, firstMessageDomTs: null,
       replyId, precedingId, replyPresentAtResponse, matchedReplyId:false,
@@ -2720,6 +2766,88 @@ function quotaGenerationMetadata(v){
       : removed.nodeType === Node.ELEMENT_NODE && added.nodeType === Node.TEXT_NODE ? removed : null;
     return !!(wrapper?.classList?.contains('ds-native-format-dialogue-fix'));
   }
+  // Toolkit observations share the existing bounded mutation callback and
+  // generation follow-ups. Scoped characterData/style subscriptions use the
+  // SAME observer, only on known stats containers (never all chat text).
+  const toolkitStats=globalThis.SCIToolkitStats;
+  let toolkitScope=null, toolkitCaps=null, toolkitSeen=new Map(), toolkitObserved=new WeakSet(), toolkitObservedCount=0;
+  let toolkitCoverageReasons=new Set();
+  function toolkitActive(){return !!toolkitStats&&!!settings?.recording&&!extensionContextInvalidated&&!isQolWorkerPage()&&(isNormalChatRoute()||isStoryRoute());}
+  function toolkitBase(trigger){return {type:'research',conversationId:toolkitStats.route(location.href),trigger,toolkitVersion:toolkitCaps?.version||null,enabled:toolkitCaps?.enabled??null,messageIds:toolkitCaps?.messageIds??null,timestamps:toolkitCaps?.timestamps??null};}
+  function toolkitCoverage(reason,omitted,trigger){
+    // One marker per reason per route/capture epoch, a lower bound not a total.
+    if(!toolkitActive()||toolkitCoverageReasons.has(reason))return;toolkitCoverageReasons.add(reason);
+    emit({...toolkitBase(trigger),subtype:'toolkit-stats-coverage',reason,omitted:Math.min(1000000,Math.max(1,omitted||1))});
+  }
+  function toolkitObserveMessage(el,trigger,relatedRequestId=null,force=false){
+    if(!toolkitActive()||!settings.captureDom||!toolkitCaps?.present||!el?.isConnected)return;
+    const p=toolkitStats.inspect(el,document);if(!p)return;
+    const node=el.querySelector(toolkitStats.statsSelector);
+    if(node&&domObserver&&!toolkitObserved.has(node)){
+      if(toolkitObservedCount<8192){domObserver.observe(node,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['data-version-id','style','class','hidden','aria-hidden']});toolkitObserved.add(node);toolkitObservedCount++;}
+      else toolkitCoverage('scope-limit',1,trigger);
+    }
+    const key=p.messageId,signature=JSON.stringify([p,toolkitCaps.enabled]);
+    if(!force&&toolkitSeen.get(key)===signature)return;
+    if(toolkitSeen.size>=512&&!toolkitSeen.has(key))toolkitSeen.delete(toolkitSeen.keys().next().value);
+    toolkitSeen.set(key,signature);
+    emit({...toolkitBase(trigger),subtype:'toolkit-stats-observed',...p,relatedRequestId,pageHidden:document.hidden===true});
+  }
+  function toolkitSeed(trigger){
+    if(!toolkitActive()||!settings.captureDom||!toolkitCaps?.present)return;
+    const list=document.querySelectorAll(toolkitStats.selector),limit=128;
+    const started=performance.now();let i=0;for(;i<Math.min(list.length,limit);i++){if(i>=8&&performance.now()-started>8)break;toolkitObserveMessage(list[i],trigger);}
+    if(list.length>i)toolkitCoverage('initial-limit',list.length-i,trigger);
+    if(!list.length&&isStoryRoute())toolkitCoverage('identity-unavailable',1,trigger);
+  }
+  function toolkitRefresh(trigger){
+    if(!toolkitActive()){if(toolkitScope!==null){toolkitScope=null;toolkitCaps=null;toolkitSeen.clear();toolkitCoverageReasons.clear();}return;}
+    const scope=location.pathname,changed=toolkitScope!==scope;
+    if(changed){toolkitScope=scope;toolkitSeen.clear();toolkitCoverageReasons.clear();toolkitCaps=null;}
+    const next=toolkitStats.capabilities(document),different=JSON.stringify(next)!==JSON.stringify(toolkitCaps);
+    if(changed||different){toolkitCaps=next;if(next.present)toolkitSeed(changed?trigger:'capability-change');}
+  }
+  function toolkitReset(){toolkitScope=null;toolkitCaps=null;toolkitSeen.clear();toolkitObserved=new WeakSet();toolkitObservedCount=0;toolkitCoverageReasons.clear();}
+  function toolkitMutation(m,batch){
+    if(!toolkitCaps?.present||!toolkitActive()||!settings.captureDom)return;
+    const t=elementFor(m.target);if(!t)return;
+    if(m.type==='characterData'&&!t.closest(toolkitStats.statsSelector))return;
+    // Only stats/header/message/list changes can affect the witness. Avoid
+    // inspecting the text or descendants of ordinary message content.
+    const stats=t.closest(toolkitStats.statsSelector),header=t.closest('[data-testid="ChatBubbleHeader"]');
+    if(stats||header||t.matches(toolkitStats.selector)||t.matches('[data-testid="ChatBubble-Column"],[data-testid="ChatBubble"]')){
+      const el=toolkitStats.messageRoot(t);if(el)batch.add(el);
+    }
+    if(m.type!=='childList')return;
+    const list=t.matches('[data-testid="ChatMessageList"]');
+    const added=m.addedNodes||[];if(added.length>32&&(list||header||stats))toolkitCoverage('mutation-limit',added.length-32,'mutation');
+    for(let i=0;i<Math.min(added.length,32)&&batch.size<32;i++){const n=added[i];
+      if(n.nodeType!==Node.ELEMENT_NODE)continue;
+      if(n.matches(toolkitStats.selector)){batch.add(n);continue;}
+      if(n.matches(toolkitStats.statsSelector)||n.matches('[data-testid="ChatBubbleHeader"]')){const el=toolkitStats.messageRoot(n);if(el)batch.add(el);continue;}
+      if(list||n.matches('[data-testid="ChatMessageList"]')||t.id==='root'||n.matches('[data-testid="ChatPage"],[data-testid="ChatAppearanceScope"]')){
+        for(const el of n.querySelectorAll(toolkitStats.selector)){if(batch.size>=32){toolkitCoverage('mutation-limit',1,'mutation');break;}batch.add(el);}
+      }
+    }
+    if(list){const removed=m.removedNodes||[];if(removed.length>32)toolkitCoverage('mutation-limit',removed.length-32,'mutation');for(let i=0;i<Math.min(removed.length,32);i++){const n=removed[i];if(n.nodeType!==Node.ELEMENT_NODE||n.isConnected)continue;const candidates=n.matches(toolkitStats.selector)?[n]:[];for(const el of candidates){const mid=toolkitStats.messageId(el);if(mid&&toolkitSeen.has(mid)){toolkitSeen.delete(mid);emit({...toolkitBase('unmount'),subtype:'toolkit-stats-observed',messageId:mid,state:'unmounted',fields:[],visibility:'not-applicable',association:'unobserved',containers:0,pageHidden:document.hidden===true});}}}}
+  }
+  function toolkitExactReply(replyId,trigger,relatedRequestId){
+    if(!toolkitActive()||!settings.captureDom||!toolkitStats.id(replyId))return;
+    toolkitRefresh(trigger);if(!toolkitCaps?.present)return;
+    const el=document.getElementById(`message-${replyId}`);if(el)toolkitObserveMessage(el,trigger,relatedRequestId,true);
+  }
+  function toolkitDelivery(name,raw,transport){
+    if(!toolkitActive()||!toolkitStats.deliveries.includes(name))return;
+    try{toolkitRefresh('event-delivery');if(!toolkitCaps?.present)toolkitCoverage('toolkit-capability-unavailable',1,'event-delivery');const d=toolkitStats.delivery(name,raw,transport);if(!d)return;
+      emit({...toolkitBase('event-delivery'),subtype:'toolkit-event-delivery',...d});
+      if(settings.captureDom&&toolkitCaps?.present)for(const row of d.rows.slice(0,16)){const el=document.getElementById(`message-${row.versionId||row.messageId}`);if(el)toolkitObserveMessage(el,'event-delivery');}
+    }catch(_){const d=toolkitStats.delivery(name,null,transport);if(d)emit({...toolkitBase('event-delivery'),subtype:'toolkit-event-delivery',...d});} // Firefox may deny access to extension-owned CustomEvent detail.
+  }
+  for(const name of toolkitStats?.deliveries||[]){
+    // Capture at window sees document/element events too; avoid duplicate
+    // listeners and never dispatch, acknowledge or alter the original event.
+    window.addEventListener(name,e=>{try{toolkitDelivery(name,e.detail,'custom-event');}catch(_){toolkitDelivery(name,null,'custom-event');}},true);
+  }
   function startDomObserver() {
     if (domObserver || !settings?.recording || !settings?.captureDom || isQolWorkerPage()) return;
     const begin = () => {
@@ -2744,14 +2872,19 @@ function quotaGenerationMetadata(v){
         }
         const useFastCapture = !!fastReason || highFanout || !highDetail || mutations.length > 80 || Date.now() < selfThrottleUntil;
         const hiddenAtCallback = document.hidden === true;
+        const loreBucket=loreEditorScope()?loreEditorCounts[hiddenAtCallback?'hidden':'visible']:null;
         const callbackReplyChecks = hiddenAtCallback ? null : new Set();
         const fastBudget = { patterns: new Map(), snapshots: new WeakMap(), snapshotCount: 0, chatRoute: isNormalChatRoute() || isStoryRoute(), messageDescendantScans: IS_MOBILE_LIGHTWEIGHT ? 2 : (highDetail ? 12 : 8), qolAncestorScans: IS_MOBILE_LIGHTWEIGHT ? 2 : (highDetail ? 16 : 6) };
         const detailCap = domDetailSampleCap();
         let formattingSwaps = 0;
         const maxRecords = Math.min(mutations.length, DOM_CALLBACK_MAX_RECORDS);
+        const toolkitBatch=new Set();
+        if((toolkitScope!==null||toolkitActive())&&(toolkitScope!==location.pathname||mutations.slice(0,maxRecords).some(m=>m.target===document.documentElement&&m.attributeName==='data-sai-toolkit-capabilities')))toolkitRefresh('route-change');
         const timeBudget = DOM_CALLBACK_BUDGET_MS + (highDetail && !IS_MOBILE_LIGHTWEIGHT ? 2 : 0);
         if (mutations.length > maxRecords) {
           domStats.budgetSkippedMutationRecords += mutations.length - maxRecords;
+          if(loreBucket)loreBucket.recordLimitOmitted+=mutations.length-maxRecords;
+          if(toolkitCaps?.present)toolkitCoverage('mutation-limit',mutations.length-maxRecords,'mutation');
           domStats.recordLimitCallbacks++;
           if (IS_MOBILE_LIGHTWEIGHT) domStats.mobileSkippedMutationRecords += mutations.length - maxRecords;
         }
@@ -2760,12 +2893,18 @@ function quotaGenerationMetadata(v){
           // giant burst to completion while chat rendering is stalled.
           if (i >= 4 && (i & 3) === 0 && performance.now() - observerStarted > timeBudget) {
             domStats.budgetSkippedMutationRecords += maxRecords - i;
+            if(loreBucket)loreBucket.recordLimitOmitted+=maxRecords-i;
+            if(toolkitCaps?.present)toolkitCoverage('mutation-limit',maxRecords-i,'mutation');
             if (IS_MOBILE_LIGHTWEIGHT) domStats.mobileSkippedMutationRecords += maxRecords - i;
             domStats.budgetExceededCallbacks++;
             domSlowObserverUntil = Math.max(domSlowObserverUntil, Date.now() + 30_000);
             break;
           }
           const m = mutations[i];
+          if(loreBucket)loreEditorMutation(m,loreBucket);
+          if(toolkitBatch.size<32)toolkitMutation(m,toolkitBatch);else if(toolkitCaps?.present)toolkitCoverage('mutation-limit',1,'mutation');
+          // Scoped text changes are for the Toolkit witness only, not generic DOM text capture.
+          if(m.type==='characterData'||['data-sai-toolkit-capabilities','data-active-version-id','data-version-id','style'].includes(m.attributeName))continue;
           if (isResearchStatusMutation(m)) { observeResearchStatus(m); continue; }
           if (isKnownDialogueFormattingSwap(m)) {
             formattingSwaps++;
@@ -2790,6 +2929,7 @@ function quotaGenerationMetadata(v){
             domQueue.push(item);
           }
         }
+        for(const el of toolkitBatch){if(performance.now()-observerStarted>timeBudget){toolkitCoverage('mutation-limit',toolkitBatch.size,'mutation');break;}toolkitObserveMessage(el,'mutation');}
         if (formattingSwaps) {
           // Aggregate all occurrences accurately without individually describing,
           // pattern-hashing, ancestor-checking, or saving three million examples.
@@ -2831,23 +2971,25 @@ function quotaGenerationMetadata(v){
             domSlowObserverUntil = Math.max(domSlowObserverUntil, Date.now() + 120_000);
           }
         }
-        if (!domTimer && domStats.totalMutations) domTimer = setTimeout(flushDom, 500);
+        if (!domTimer && (domStats.totalMutations || (loreBucket && Object.values(loreBucket).some(Boolean)))) domTimer = setTimeout(flushDom, 500);
       });
       // Lite diagnostics: track structural churn and a compact set of state/class
       // changes. Avoid character-data and Inspector/QoL ownership attributes so the
       // observer measures page pressure without becoming part of that pressure.
       const observerOptions = IS_MOBILE_LIGHTWEIGHT
-        ? { subtree: true, childList: true }
+        ? { subtree: true, childList: true, attributes:true, attributeFilter:['data-sai-toolkit-capabilities'] }
         : { subtree: true, childList: true, attributes: true,
-            attributeFilter: ['class','id','hidden','disabled','aria-hidden','aria-disabled','aria-expanded','aria-pressed','data-state','data-status','data-testid'] };
+            attributeFilter: ['class','id','hidden','disabled','aria-hidden','aria-disabled','aria-expanded','aria-pressed','data-state','data-status','data-testid','data-sai-toolkit-capabilities','data-active-version-id'] };
+      toolkitReset();
       domObserver.observe(document.documentElement, observerOptions);
+      toolkitRefresh('initial');
     };
     if (document.documentElement) begin(); else document.addEventListener('DOMContentLoaded', begin, { once: true });
   }
-  function stopDomObserver() { domObserver?.disconnect(); domObserver = null; }
+  function stopDomObserver() { domObserver?.disconnect(); domObserver = null; toolkitReset(); resetLoreEditor(); }
   function flushDom() {
     domTimer = null;
-    if (!domStats.totalMutations) return;
+    if (!domStats.totalMutations) {if(loreEditorCounts)loreFormWitness('dom-batch');return;}
     const flushStarted = performance.now();
     if(lastTierObservation==null||lastTierObservation==='unknown') {
       if(Date.now()-lastTierDomCheckAt>=30000){lastTierDomCheckAt=Date.now();observeNativeTier('dom-batch');}
@@ -2991,6 +3133,7 @@ function quotaGenerationMetadata(v){
       traceSessionId: traceSessionId ? String(traceSessionId).slice(0, 200) : null,
       // Local ordinal, not a raw session identifier or credential fingerprint.
       qolTraceGroup: localQolTraceGroup(traceSessionId),
+      qolPageGroup: localQolTraceGroup(sessionId),
       workerSessionId: workerSessionId ? String(workerSessionId).slice(0, 200) : null,
       // Export sanitization redacts raw session IDs. Keep a bounded one-way
       // worker group fingerprint for distinguishing concurrent worker streams.
@@ -3761,11 +3904,12 @@ function quotaGenerationMetadata(v){
   }
   window.addEventListener('message', e => {
     if (e.source !== window || !e.data) return;
+    if(e.origin===location.origin){const name=[e.data.type,e.data.event,e.data.action,e.data.eventName,e.data.name,e.data.source].find(v=>toolkitStats?.deliveries.includes(v));if(name)toolkitDelivery(name,e.data,'window-message');}
     if (e.data.source === BRIDGE_SOURCE && e.data.pageId === PAGE_ID) {
       // The page bridge remains installed for the lifetime of the document, but
       // expensive correlation/render bookkeeping must sleep when recording is off.
       const rawBridgeEvent = e.data.event || {};
-      if(rawBridgeEvent.type==='lifecycle'&&rawBridgeEvent.subtype==='route-change')webVersionEvidence?.reset();
+      if(rawBridgeEvent.type==='lifecycle'&&rawBridgeEvent.subtype==='route-change'){webVersionEvidence?.reset();toolkitRefresh('route-change');}
       if (settings?.sct) { try { globalThis.SCI_SCT_CAPTURE?.bridge(rawBridgeEvent); } catch (_) {} }
       if (rawBridgeEvent.type === 'lifecycle' &&
           (rawBridgeEvent.subtype === 'bridge-installed' || rawBridgeEvent.subtype === 'bridge-pong')) {
@@ -3776,6 +3920,7 @@ function quotaGenerationMetadata(v){
       }
       if (!settings?.recording) return;
       const event = enrichBridgeEvent(rawBridgeEvent);
+      if(!settings.capturePerformance&&isSuccessfulChatResponse(event)){const tk=toolkitStats.generation(event);if(tk?.messageId)toolkitExactReply(tk.messageId,'generation-response',event.requestId);}
       beginGenerationRenderWindow(event);
       if (event.type === 'network') handleBridgeNetworkEvent(event);
       else if (event.type === 'storage') handleStorageEvent(event);
@@ -3849,7 +3994,7 @@ function quotaGenerationMetadata(v){
           if(typeof rawMarker.userAiPaired==='boolean')data.userAiPaired=rawMarker.userAiPaired;
           if(['inspector-not-recording','inspector-not-ready','inspector-unavailable','browser-unavailable','browser-not-ready','account-not-verified','profile-unavailable','counter-tab-unavailable','rate-limit-cooldown-expired','native-network-429','persisted-hold','first-exact-reply-after-429','post-reload-history-ready'].includes(rawMarker.reason))data.reason=rawMarker.reason;
           if(['free','get-a-taste','true-supporter','all-in','unknown'].includes(rawMarker.tier))data.tier=rawMarker.tier;
-          if(rawAction==='driver-performance-sample'){const sample=globalThis.SCICounterSample?.sample(rawMarker);if(sample)data.performanceEvidence=sample;}
+          if(rawAction==='driver-performance-sample'){const sample=globalThis.SCICounterSample?.wire(rawMarker);if(sample)data.performanceEvidence=sample;}
           const canonical={'send-attempt':'counter-send','confirmed':'counter-confirmed'}[rawAction]||rawAction;
           emit({type:'driver',subtype:canonical,action:rawAction,role:'counter',phase:'event',driverNumber:data.number??null,...(rawAction==='driver-performance-sample'&&typeof rawMarker.page==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(rawMarker.page)?{driverPath:rawMarker.page}:{}),counterEvidence:data,interaction:interactionState()});return;
         }
@@ -3867,7 +4012,7 @@ function quotaGenerationMetadata(v){
           if(Number.isSafeInteger(counterWire.observedAt)&&counterWire.observedAt>=946684800000&&counterWire.observedAt<=4102444800000)counterEvidence.at=counterWire.observedAt;
           if(typeof counterWire.eventId==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(counterWire.eventId)&&counterWire.eventId===m.target)counterEvidence.markerRef=counterWire.eventId;
           if(m.label==='post-reload-history-ready')counterEvidence.reason=m.label;
-          if(action==='driver-performance-sample'){const sample=globalThis.SCICounterSample?.sample(rawMarker.counterTelemetry);if(sample)counterEvidence.performanceEvidence=sample;}
+          if(action==='driver-performance-sample'){const sample=globalThis.SCICounterSample?.wire(rawMarker.counterTelemetry);if(sample)counterEvidence.performanceEvidence=sample;}
         }
         emit({
           type: 'driver',
