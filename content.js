@@ -1,8 +1,8 @@
 (() => {
   // Static source stamp: never call the runtime manifest API from an injected
   // page script. The runtime API can disappear after a hot extension reload.
-  const INSPECTOR_VERSION = '0.1.37';
-  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.37-source-v1';
+  const INSPECTOR_VERSION = '0.1.38';
+  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.38-source-v2';
   const PAGE_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   // The main collector and the additive Driver-support probe are two IIFEs in
   // the same content-script world. Link their shutdowns by this *instance-local*
@@ -65,6 +65,7 @@
   const DOM_DETAIL_SAMPLE_CAP = 16;
   let domStats = makeDomStats();
   let domTimer = null;
+  let domBatchStartAt=0,domBatchUrl=null,domBatchTargetMs=500;
   let perfObservers = [];
   let layoutCaptureEpoch = 0;
   const seenPerformanceEntries = {
@@ -1033,8 +1034,8 @@ function inspectorRedactUrlsInText(value) {
     const measure=!!settings?.recording&&!!settings?.capturePerformance&&(++emitSampleSerial%32===0);
     const sampleStarted=measure?performance.now():0;
     try {
-      const pageUrl = redactString(location.href);
-      const prepared = privacySafeStateSnapshot(event);
+      const pageUrl = redactString(event.type==='dom'&&event.subtype==='mutation-batch'&&event.batchPageUrl?event.batchPageUrl:location.href);
+      const prepared = privacySafeStateSnapshot(SCI_SCANNER.isEvent(event)?SCI_SCANNER.safeEvent(event):event);
       const payload = { ...prepared, ts: prepared.ts || Date.now(), pageId: PAGE_ID, pageUrl, ...(PAGE_ROLE ? { pageRole: PAGE_ROLE } : {}) };
       if (!payload.url) payload.url = pageUrl;
       queuePayload(SCI_NATIVE_SETTINGS.sanitizeEvent(payload,sanitize));
@@ -1907,10 +1908,12 @@ function quotaGenerationMetadata(v){
     }, false);
 
     document.addEventListener('visibilitychange', () => {
+      flushPendingDom();
       if(document.visibilityState!=='visible'&&nativeNavPending)finishNativeNav('intervening-input',false);
       windowFocused = document.hasFocus();
       emit({ type: 'lifecycle', subtype: 'visibility-change', visibilityState: document.visibilityState, interaction: interactionState() });
       observeNativeTier('visibility-change'); loreFormWitness('visibility-change');
+      if(!document.hidden&&toolkitActive()&&!toolkitRefresh('visibility-return'))toolkitSeed('visibility-return');
     }, true);
 
     // Observe at window capture before QoL may stop the event at document.
@@ -1930,6 +1933,7 @@ function quotaGenerationMetadata(v){
       setTimeout(() => samplePagePressure('page-show'), 250);
     });
     window.addEventListener('pagehide', e => {
+      flushPendingDom();
       finishNativeNav('pagehide',false);
       finalizeAbandonedGenerationWindows('page-hidden-before-dom-check');
       const at = Date.now();
@@ -1937,6 +1941,7 @@ function quotaGenerationMetadata(v){
       flushTransientAggregates('pagehide', {at, persisted: !!e.persisted});
     });
     document.addEventListener('freeze', () => {
+      flushPendingDom();
       finishNativeNav('freeze',false);
       finalizeAbandonedGenerationWindows('page-frozen-before-dom-check');
       emit({ type: 'lifecycle', subtype: 'page-freeze', interaction: interactionState() });
@@ -1980,6 +1985,7 @@ function quotaGenerationMetadata(v){
       budgetSkippedMutationRecords: 0, budgetExceededCallbacks: 0, recordLimitCallbacks: 0,
       messageNodesAdded: 0, messageNodesRemoved: 0, observerCallbacks: 0,
       inspectorObserverMs: 0, inspectorObserverWallMs: 0,
+      toolkitMutationCalls:0, toolkitCandidateMs:0, toolkitInspectionCalls:0, toolkitInspectionMs:0, toolkitCallbacks:0, toolkitSkippedCandidates:0,
       observerTimingContaminatedCallbacks: 0, observerTimingContaminatedWallMs: 0,
       fastModeCallbacks: 0, fastModeMutations: 0, fastModeReasons: new Map(),
       maxObserverCallbackMs: 0, observerCallbacksOver16ms: 0, observerCallbacksOver50ms: 0,
@@ -2771,7 +2777,7 @@ function quotaGenerationMetadata(v){
   // SAME observer, only on known stats containers (never all chat text).
   const toolkitStats=globalThis.SCIToolkitStats;
   let toolkitScope=null, toolkitCaps=null, toolkitSeen=new Map(), toolkitObserved=new WeakSet(), toolkitObservedCount=0;
-  let toolkitCoverageReasons=new Set();
+  let toolkitCoverageReasons=new Set(),toolkitLateSeen=new Set();
   function toolkitActive(){return !!toolkitStats&&!!settings?.recording&&!extensionContextInvalidated&&!isQolWorkerPage()&&(isNormalChatRoute()||isStoryRoute());}
   function toolkitBase(trigger){return {type:'research',conversationId:toolkitStats.route(location.href),trigger,toolkitVersion:toolkitCaps?.version||null,enabled:toolkitCaps?.enabled??null,messageIds:toolkitCaps?.messageIds??null,timestamps:toolkitCaps?.timestamps??null};}
   function toolkitCoverage(reason,omitted,trigger){
@@ -2779,48 +2785,68 @@ function quotaGenerationMetadata(v){
     if(!toolkitActive()||toolkitCoverageReasons.has(reason))return;toolkitCoverageReasons.add(reason);
     emit({...toolkitBase(trigger),subtype:'toolkit-stats-coverage',reason,omitted:Math.min(1000000,Math.max(1,omitted||1))});
   }
-  function toolkitObserveMessage(el,trigger,relatedRequestId=null,force=false){
+  function toolkitObserveMessage(el,trigger,relatedRequestId=null,churn=null){
     if(!toolkitActive()||!settings.captureDom||!toolkitCaps?.present||!el?.isConnected)return;
-    const p=toolkitStats.inspect(el,document);if(!p)return;
-    const node=el.querySelector(toolkitStats.statsSelector);
+    const p=toolkitStats.inspect(el,document,node=>{
     if(node&&domObserver&&!toolkitObserved.has(node)){
       if(toolkitObservedCount<8192){domObserver.observe(node,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['data-version-id','style','class','hidden','aria-hidden']});toolkitObserved.add(node);toolkitObservedCount++;}
       else toolkitCoverage('scope-limit',1,trigger);
-    }
-    const key=p.messageId,signature=JSON.stringify([p,toolkitCaps.enabled]);
-    if(!force&&toolkitSeen.get(key)===signature)return;
+    }});if(!p)return;
+    const key=p.messageId,signature=JSON.stringify([p,toolkitCaps.enabled,document.hidden===true]);
+    const lateKey=trigger==='generation-followup-8s'&&relatedRequestId?key+'|'+relatedRequestId:null;
+    const late=lateKey&&!toolkitLateSeen.has(lateKey);if(late){if(toolkitLateSeen.size>=512)toolkitLateSeen.delete(toolkitLateSeen.values().next().value);toolkitLateSeen.add(lateKey);}
+    // Repeated follow-ups of the same state do not produce new records.
+    // A real direct-node change survives deduplication even if final state is unchanged.
+    if(!late&&toolkitSeen.get(key)===signature&&!churn?.containerAdded&&!churn?.containerRemoved)return;
     if(toolkitSeen.size>=512&&!toolkitSeen.has(key))toolkitSeen.delete(toolkitSeen.keys().next().value);
     toolkitSeen.set(key,signature);
-    emit({...toolkitBase(trigger),subtype:'toolkit-stats-observed',...p,relatedRequestId,pageHidden:document.hidden===true});
+    emit({...toolkitBase(trigger),subtype:'toolkit-stats-observed',...p,classifierRevision:2,relatedRequestId,containerAdded:churn?.containerAdded??0,containerRemoved:churn?.containerRemoved??0,pageHidden:document.hidden===true});
   }
   function toolkitSeed(trigger){
     if(!toolkitActive()||!settings.captureDom||!toolkitCaps?.present)return;
     const list=document.querySelectorAll(toolkitStats.selector),limit=128;
-    const started=performance.now();let i=0;for(;i<Math.min(list.length,limit);i++){if(i>=8&&performance.now()-started>8)break;toolkitObserveMessage(list[i],trigger);}
+    const started=performance.now();let i=0;for(;i<Math.min(list.length,limit);i++){if(i>=8&&performance.now()-started>8)break;toolkitObserveMessage(list[list.length-1-i],trigger);}
     if(list.length>i)toolkitCoverage('initial-limit',list.length-i,trigger);
     if(!list.length&&isStoryRoute())toolkitCoverage('identity-unavailable',1,trigger);
   }
   function toolkitRefresh(trigger){
-    if(!toolkitActive()){if(toolkitScope!==null){toolkitScope=null;toolkitCaps=null;toolkitSeen.clear();toolkitCoverageReasons.clear();}return;}
+    if(!toolkitActive()){if(toolkitScope!==null){toolkitScope=null;toolkitCaps=null;toolkitSeen.clear();toolkitLateSeen.clear();toolkitCoverageReasons.clear();}return;}
     const scope=location.pathname,changed=toolkitScope!==scope;
-    if(changed){toolkitScope=scope;toolkitSeen.clear();toolkitCoverageReasons.clear();toolkitCaps=null;}
+    if(changed){toolkitScope=scope;toolkitSeen.clear();toolkitLateSeen.clear();toolkitCoverageReasons.clear();toolkitCaps=null;}
     const next=toolkitStats.capabilities(document),different=JSON.stringify(next)!==JSON.stringify(toolkitCaps);
-    if(changed||different){toolkitCaps=next;if(next.present)toolkitSeed(changed?trigger:'capability-change');}
+    if(changed||different){toolkitCaps=next;if(next.present){toolkitSeed(changed?trigger:'capability-change');return true;}}return false;
   }
-  function toolkitReset(){toolkitScope=null;toolkitCaps=null;toolkitSeen.clear();toolkitObserved=new WeakSet();toolkitObservedCount=0;toolkitCoverageReasons.clear();}
-  function toolkitMutation(m,batch){
-    if(!toolkitCaps?.present||!toolkitActive()||!settings.captureDom)return;
+  function toolkitReset(){toolkitScope=null;toolkitCaps=null;toolkitSeen.clear();toolkitObserved=new WeakSet();toolkitObservedCount=0;toolkitLateSeen.clear();toolkitCoverageReasons.clear();}
+  function toolkitMutationChurn(batch,el,added,removed){
+    if(!el||(!added&&!removed))return;
+    if(!batch.toolkitChurn)batch.toolkitChurn=new Map();
+    const c=batch.toolkitChurn.get(el)||{containerAdded:0,containerRemoved:0};
+    c.containerAdded=Math.min(1000000,c.containerAdded+added);c.containerRemoved=Math.min(1000000,c.containerRemoved+removed);batch.toolkitChurn.set(el,c);
+  }
+  function toolkitMutation(m,batch,active=false){
+    if(!active&&(!toolkitCaps?.present||!toolkitActive()||!settings.captureDom))return;
     const t=elementFor(m.target);if(!t)return;
-    if(m.type==='characterData'&&!t.closest(toolkitStats.statsSelector))return;
-    // Only stats/header/message/list changes can affect the witness. Avoid
-    // inspecting the text or descendants of ordinary message content.
-    const stats=t.closest(toolkitStats.statsSelector),header=t.closest('[data-testid="ChatBubbleHeader"]');
-    if(stats||header||t.matches(toolkitStats.selector)||t.matches('[data-testid="ChatBubble-Column"],[data-testid="ChatBubble"]')){
-      const el=toolkitStats.messageRoot(t);if(el)batch.add(el);
-    }
+    // Button state, disabled/pressed/expanded attributes, and ordinary message
+    // content mutations cannot by themselves change the stats witness.
+    if(m.type==='attributes'&&!['class','id','hidden','aria-hidden','style','data-testid','data-active-version-id','data-version-id'].includes(m.attributeName))return;
+    if(m.type==='attributes'&&m.attributeName==='data-active-version-id'){const el=toolkitStats.messageRoot(t);if(el)batch.add(el);return;}
+    // A callback-local cache avoids repeated closest()/matches() for streaming
+    // text and attribute bursts. Only structural/header/stat targets need a root.
+    const cache=batch.toolkitTargets||(batch.toolkitTargets=new WeakMap());let context=cache.get(t);
+    if(!context){const stats=t.closest(toolkitStats.statsSelector),header=stats?null:t.closest('[data-testid="ChatBubbleHeader"]');
+      const structural=!!(stats||header||t.matches(toolkitStats.selector)||t.matches('[data-testid="ChatBubble-Column"],[data-testid="ChatBubble"]'));
+      context={stats:!!stats,structural,host:structural?toolkitStats.messageRoot(t):null,list:t.matches('[data-testid="ChatMessageList"]')};cache.set(t,context);}
+    const {stats,structural,host,list}=context;
+    if(m.type==='characterData'&&!stats)return;
+    if(host)batch.add(host);
     if(m.type!=='childList')return;
-    const list=t.matches('[data-testid="ChatMessageList"]');
-    const added=m.addedNodes||[];if(added.length>32&&(list||header||stats))toolkitCoverage('mutation-limit',added.length-32,'mutation');
+    const added=m.addedNodes||[],removed=m.removedNodes||[];
+    if(host){
+      const countDirect=nodes=>{let n=0;for(let i=0;i<Math.min(nodes.length,32);i++){const x=nodes[i];if(x.nodeType===Node.ELEMENT_NODE&&x.matches(toolkitStats.statsSelector))n++;}return n;};
+      if(removed.length>32)toolkitCoverage('mutation-limit',removed.length-32,'mutation');
+      toolkitMutationChurn(batch,host,countDirect(added),countDirect(removed));
+    }
+    if(added.length>32&&(list||structural))toolkitCoverage('mutation-limit',added.length-32,'mutation');
     for(let i=0;i<Math.min(added.length,32)&&batch.size<32;i++){const n=added[i];
       if(n.nodeType!==Node.ELEMENT_NODE)continue;
       if(n.matches(toolkitStats.selector)){batch.add(n);continue;}
@@ -2829,30 +2855,34 @@ function quotaGenerationMetadata(v){
         for(const el of n.querySelectorAll(toolkitStats.selector)){if(batch.size>=32){toolkitCoverage('mutation-limit',1,'mutation');break;}batch.add(el);}
       }
     }
-    if(list){const removed=m.removedNodes||[];if(removed.length>32)toolkitCoverage('mutation-limit',removed.length-32,'mutation');for(let i=0;i<Math.min(removed.length,32);i++){const n=removed[i];if(n.nodeType!==Node.ELEMENT_NODE||n.isConnected)continue;const candidates=n.matches(toolkitStats.selector)?[n]:[];for(const el of candidates){const mid=toolkitStats.messageId(el);if(mid&&toolkitSeen.has(mid)){toolkitSeen.delete(mid);emit({...toolkitBase('unmount'),subtype:'toolkit-stats-observed',messageId:mid,state:'unmounted',fields:[],visibility:'not-applicable',association:'unobserved',containers:0,pageHidden:document.hidden===true});}}}}
+    if(list){const removed=m.removedNodes||[];if(removed.length>32)toolkitCoverage('mutation-limit',removed.length-32,'mutation');for(let i=0;i<Math.min(removed.length,32);i++){const n=removed[i];if(n.nodeType!==Node.ELEMENT_NODE||n.isConnected)continue;const candidates=n.matches(toolkitStats.selector)?[n]:[];for(const el of candidates){const mid=toolkitStats.messageId(el);if(mid&&toolkitSeen.has(mid)){toolkitSeen.delete(mid);emit({...toolkitBase('unmount'),subtype:'toolkit-stats-observed',messageId:mid,classifierRevision:2,state:'unmounted',fields:[],visibility:'not-applicable',association:'unobserved',containers:0,pageHidden:document.hidden===true});}}}}
   }
   function toolkitExactReply(replyId,trigger,relatedRequestId){
     if(!toolkitActive()||!settings.captureDom||!toolkitStats.id(replyId))return;
     toolkitRefresh(trigger);if(!toolkitCaps?.present)return;
-    const el=document.getElementById(`message-${replyId}`);if(el)toolkitObserveMessage(el,trigger,relatedRequestId,true);
+    const el=document.getElementById(`message-${replyId}`);if(el)toolkitObserveMessage(el,trigger,relatedRequestId);
   }
-  function toolkitDelivery(name,raw,transport){
+  function toolkitDelivery(name,raw,transport,observedAt=Date.now()){
     if(!toolkitActive()||!toolkitStats.deliveries.includes(name))return;
-    try{toolkitRefresh('event-delivery');if(!toolkitCaps?.present)toolkitCoverage('toolkit-capability-unavailable',1,'event-delivery');const d=toolkitStats.delivery(name,raw,transport);if(!d)return;
-      emit({...toolkitBase('event-delivery'),subtype:'toolkit-event-delivery',...d});
-      if(settings.captureDom&&toolkitCaps?.present)for(const row of d.rows.slice(0,16)){const el=document.getElementById(`message-${row.versionId||row.messageId}`);if(el)toolkitObserveMessage(el,'event-delivery');}
-    }catch(_){const d=toolkitStats.delivery(name,null,transport);if(d)emit({...toolkitBase('event-delivery'),subtype:'toolkit-event-delivery',...d});} // Firefox may deny access to extension-owned CustomEvent detail.
+    let d=null;
+    try{d=toolkitStats.delivery(name,raw,transport);}catch(_){d=toolkitStats.delivery(name,null,transport);} // Firefox may deny access to CustomEvent detail.
+    if(!d)return;
+    // Record the observer's receipt once, even if a later DOM check throws.
+    try{toolkitRefresh('event-delivery');if(!toolkitCaps?.present)toolkitCoverage('toolkit-capability-unavailable',1,'event-delivery');}catch(_){}
+    emit({...toolkitBase('event-delivery'),subtype:'toolkit-event-delivery',...d,ts:observedAt,observation:'page-event-observed',processing:'unobservable'});
+    try{if(settings.captureDom&&toolkitCaps?.present)for(const row of d.rows.slice(0,16)){if(!row.messageId||row.conversationStatus==='conflicting'||row.eventConversationId&&row.eventConversationId!==toolkitStats.route(location.href))continue;const el=document.getElementById(`message-${row.messageId}`);if(el)toolkitObserveMessage(el,'event-delivery');}}catch(_){}
   }
   for(const name of toolkitStats?.deliveries||[]){
     // Capture at window sees document/element events too; avoid duplicate
     // listeners and never dispatch, acknowledge or alter the original event.
-    window.addEventListener(name,e=>{try{toolkitDelivery(name,e.detail,'custom-event');}catch(_){toolkitDelivery(name,null,'custom-event');}},true);
+    window.addEventListener(name,e=>{const at=Date.now();let detail=null;try{detail=e.detail;}catch(_){}try{toolkitDelivery(name,detail,'custom-event',at);}catch(_){}},true);
   }
   function startDomObserver() {
     if (domObserver || !settings?.recording || !settings?.captureDom || isQolWorkerPage()) return;
     const begin = () => {
       if (!document.documentElement || domObserver) return;
       domObserver = new MutationObserver(mutations => {
+        if(domTimer&&domBatchUrl!==location.href)flushPendingDom();
         const observerStarted = performance.now();
         const fastReason = domFastModeReason(mutations);
         if (fastReason) {
@@ -2880,6 +2910,7 @@ function quotaGenerationMetadata(v){
         const maxRecords = Math.min(mutations.length, DOM_CALLBACK_MAX_RECORDS);
         const toolkitBatch=new Set();
         if((toolkitScope!==null||toolkitActive())&&(toolkitScope!==location.pathname||mutations.slice(0,maxRecords).some(m=>m.target===document.documentElement&&m.attributeName==='data-sai-toolkit-capabilities')))toolkitRefresh('route-change');
+        const toolkitOn=!!toolkitCaps?.present&&toolkitActive();if(toolkitOn)domStats.toolkitCallbacks++;
         const timeBudget = DOM_CALLBACK_BUDGET_MS + (highDetail && !IS_MOBILE_LIGHTWEIGHT ? 2 : 0);
         if (mutations.length > maxRecords) {
           domStats.budgetSkippedMutationRecords += mutations.length - maxRecords;
@@ -2902,7 +2933,7 @@ function quotaGenerationMetadata(v){
           }
           const m = mutations[i];
           if(loreBucket)loreEditorMutation(m,loreBucket);
-          if(toolkitBatch.size<32)toolkitMutation(m,toolkitBatch);else if(toolkitCaps?.present)toolkitCoverage('mutation-limit',1,'mutation');
+          if(toolkitOn){if(toolkitBatch.size<32){const started=performance.now();toolkitMutation(m,toolkitBatch,true);domStats.toolkitMutationCalls++;domStats.toolkitCandidateMs+=Math.max(0,performance.now()-started);}else{domStats.toolkitSkippedCandidates++;toolkitCoverage('mutation-limit',1,'mutation');}}
           // Scoped text changes are for the Toolkit witness only, not generic DOM text capture.
           if(m.type==='characterData'||['data-sai-toolkit-capabilities','data-active-version-id','data-version-id','style'].includes(m.attributeName))continue;
           if (isResearchStatusMutation(m)) { observeResearchStatus(m); continue; }
@@ -2929,7 +2960,7 @@ function quotaGenerationMetadata(v){
             domQueue.push(item);
           }
         }
-        for(const el of toolkitBatch){if(performance.now()-observerStarted>timeBudget){toolkitCoverage('mutation-limit',toolkitBatch.size,'mutation');break;}toolkitObserveMessage(el,'mutation');}
+        let toolkitInspected=0;for(const el of toolkitBatch){if(performance.now()-observerStarted>timeBudget){const omitted=toolkitBatch.size-toolkitInspected;domStats.toolkitSkippedCandidates+=omitted;toolkitCoverage('mutation-limit',omitted,'mutation');break;}const started=performance.now();toolkitObserveMessage(el,'mutation',null,toolkitBatch.toolkitChurn?.get(el));toolkitInspected++;domStats.toolkitInspectionCalls++;domStats.toolkitInspectionMs+=Math.max(0,performance.now()-started);}
         if (formattingSwaps) {
           // Aggregate all occurrences accurately without individually describing,
           // pattern-hashing, ancestor-checking, or saving three million examples.
@@ -2971,7 +3002,13 @@ function quotaGenerationMetadata(v){
             domSlowObserverUntil = Math.max(domSlowObserverUntil, Date.now() + 120_000);
           }
         }
-        if (!domTimer && (domStats.totalMutations || (loreBucket && Object.values(loreBucket).some(Boolean)))) domTimer = setTimeout(flushDom, 500);
+        if (!domTimer && (domStats.totalMutations || domStats.toolkitCallbacks || (loreBucket && Object.values(loreBucket).some(Boolean)))) {
+          domBatchStartAt=Date.now();domBatchUrl=location.href;
+          // Hidden My Chats churn needs counts, not four identical detail rows.
+          // Keep foreground, chat, lore and high-detail windows unchanged.
+          domBatchTargetMs=document.hidden&&location.pathname==='/chats'&&!highDetail&&!toolkitOn&&!loreBucket?2000:500;
+          domTimer=setTimeout(flushDom,domBatchTargetMs);
+        }
       });
       // Lite diagnostics: track structural churn and a compact set of state/class
       // changes. Avoid character-data and Inspector/QoL ownership attributes so the
@@ -2987,9 +3024,12 @@ function quotaGenerationMetadata(v){
     if (document.documentElement) begin(); else document.addEventListener('DOMContentLoaded', begin, { once: true });
   }
   function stopDomObserver() { domObserver?.disconnect(); domObserver = null; toolkitReset(); resetLoreEditor(); }
+  function flushPendingDom(){if(domTimer){clearTimeout(domTimer);flushDom();}}
   function flushDom() {
     domTimer = null;
-    if (!domStats.totalMutations) {if(loreEditorCounts)loreFormWitness('dom-batch');return;}
+    const batchPageUrl=domBatchUrl, batchStartAt=domBatchStartAt, batchTargetMs=domBatchTargetMs;
+    domBatchUrl=null;domBatchStartAt=0;domBatchTargetMs=500;
+    if (!domStats.totalMutations&&!domStats.toolkitCallbacks) {if(loreEditorCounts)loreFormWitness('dom-batch');return;}
     const flushStarted = performance.now();
     if(lastTierObservation==null||lastTierObservation==='unknown') {
       if(Date.now()-lastTierDomCheckAt>=30000){lastTierDomCheckAt=Date.now();observeNativeTier('dom-batch');}
@@ -2997,6 +3037,7 @@ function quotaGenerationMetadata(v){
     loreFormWitness('dom-batch');
     const stats = {
       totalMutations: domStats.totalMutations,
+      batchTargetMs, batchObservedMs:batchStartAt?Math.max(0,Date.now()-batchStartAt):0,
       researchStatusMutations: domStats.researchStatusMutations,
       formattingSwapsCoalesced: domStats.formattingSwapsCoalesced,
       replyTextChecksCoalesced: domStats.replyTextChecksCoalesced,
@@ -3018,6 +3059,7 @@ function quotaGenerationMetadata(v){
       messageNodesAdded: domStats.messageNodesAdded,
       messageNodesRemoved: domStats.messageNodesRemoved,
       observerCallbacks: domStats.observerCallbacks,
+      toolkitObserver: {callbacks:domStats.toolkitCallbacks,mutationCalls:domStats.toolkitMutationCalls,candidateWallMs:Math.round(domStats.toolkitCandidateMs*1000)/1000,inspectionCalls:domStats.toolkitInspectionCalls,inspectionWallMs:Math.round(domStats.toolkitInspectionMs*1000)/1000,skippedCandidates:domStats.toolkitSkippedCandidates},
       inspectorObserverMs: Math.round(domStats.inspectorObserverMs * 1000) / 1000,
       inspectorObserverWallMs: Math.round(domStats.inspectorObserverWallMs * 1000) / 1000,
       observerTimingContaminatedCallbacks: domStats.observerTimingContaminatedCallbacks,
@@ -3030,7 +3072,7 @@ function quotaGenerationMetadata(v){
       maxObserverCallbackMs: Math.round(domStats.maxObserverCallbackMs * 1000) / 1000,
       observerCallbacksOver16ms: domStats.observerCallbacksOver16ms,
       observerCallbacksOver50ms: domStats.observerCallbacksOver50ms,
-      mountedMessages: sampleMountedMessageCount(),
+      mountedMessages: batchPageUrl&&batchPageUrl!==location.href?null:sampleMountedMessageCount(),
       topPatterns: topMap(domStats.patterns, 8),
       topTargets: topMap(domStats.targets, 8)
     };
@@ -3041,7 +3083,7 @@ function quotaGenerationMetadata(v){
     const active = qolContextFor(Date.now());
     if (active.activeOperations.length && attribution.source !== 'qol') attribution = { source: 'unknown-mixed', confidence: 'correlated', triggerSource: 'qol', executor: 'page/dom', reason: 'Native/unknown DOM changed while a QoL operation was active.', qol: active };
     stats.inspectorFlushMs = Math.round(Math.max(0, performance.now() - flushStarted) * 1000) / 1000;
-    emit({ type: 'dom', subtype: 'mutation-batch', changes: domQueue, stats, interaction: interactionState(), attribution });
+    emit({ type: 'dom', subtype: 'mutation-batch', batchPageUrl:batchPageUrl?redactString(batchPageUrl):undefined, changes: domQueue, stats, interaction: interactionState(), attribution });
     domQueue = [];
     domSamplePatterns = new Set();
     domStats = makeDomStats();
@@ -3157,7 +3199,7 @@ function quotaGenerationMetadata(v){
       counts,
       meta,
       attribution: { source: 'qol', confidence: 'confirmed', reason: 'Explicit QoL diagnostic telemetry.' },
-      payload: sanitizeQolTrace(inner)
+      payload: feature==='shared-scanner' ? (SCI_SCANNER.payload({type:'qol',feature,subtype,payload:inner})??sanitizeQolTrace(inner)) : sanitizeQolTrace(inner)
     };
   }
   function expandQolTelemetry(data, transport = 'postMessage') {
@@ -3475,6 +3517,7 @@ function quotaGenerationMetadata(v){
         // Privacy rules and the detailed-tracing setting still apply unchanged.
         if (IS_MOBILE_LIGHTWEIGHT && mobileTraceAccepted >= MOBILE_TRACE_EVENTS_PER_SECOND &&
             !isCriticalExportTelemetry(event) &&
+            !(SCI_SCANNER.isEvent(event)&&['scanner-run-start','scanner-run-end','scanner-first-recommendations'].includes(event.subtype)) &&
             !/^(handshake|hello|presence|error|operation-failed)/.test(event.subtype || '')) {
           mobileTraceDropped++;
           continue;
@@ -3904,12 +3947,12 @@ function quotaGenerationMetadata(v){
   }
   window.addEventListener('message', e => {
     if (e.source !== window || !e.data) return;
-    if(e.origin===location.origin){const name=[e.data.type,e.data.event,e.data.action,e.data.eventName,e.data.name,e.data.source].find(v=>toolkitStats?.deliveries.includes(v));if(name)toolkitDelivery(name,e.data,'window-message');}
+    if(e.origin===location.origin){const at=Date.now();const name=[e.data.type,e.data.event,e.data.action,e.data.eventName,e.data.name,e.data.source].find(v=>toolkitStats?.deliveries.includes(v));if(name)toolkitDelivery(name,e.data,'window-message',at);}
     if (e.data.source === BRIDGE_SOURCE && e.data.pageId === PAGE_ID) {
       // The page bridge remains installed for the lifetime of the document, but
       // expensive correlation/render bookkeeping must sleep when recording is off.
       const rawBridgeEvent = e.data.event || {};
-      if(rawBridgeEvent.type==='lifecycle'&&rawBridgeEvent.subtype==='route-change'){webVersionEvidence?.reset();toolkitRefresh('route-change');}
+      if(rawBridgeEvent.type==='lifecycle'&&rawBridgeEvent.subtype==='route-change'){flushPendingDom();webVersionEvidence?.reset();toolkitRefresh('route-change');}
       if (settings?.sct) { try { globalThis.SCI_SCT_CAPTURE?.bridge(rawBridgeEvent); } catch (_) {} }
       if (rawBridgeEvent.type === 'lifecycle' &&
           (rawBridgeEvent.subtype === 'bridge-installed' || rawBridgeEvent.subtype === 'bridge-pong')) {
@@ -4115,7 +4158,7 @@ function quotaGenerationMetadata(v){
     recording: true, captureNetworkBodies: true, captureDom: true,
     captureWebSocket: true, captureStorage: true, capturePerformance: true,
     captureErrors: true, captureQolInternals: false, qolTraceLevel: 'off',
-    maxBodyChars: 200000, maxEvents: 100000
+    maxBodyChars: 200000, maxEvents: null
   });
   function verifiedSettings(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
@@ -4150,7 +4193,7 @@ function quotaGenerationMetadata(v){
       setTimeout(() => announceInspectorToQol('startup-retry'), 1000);
       setTimeout(() => { announceInspectorToQol('startup-settled'); requestQolMetrics('startup-settled'); }, 3000);
     }
-    emit({ type: 'lifecycle', subtype: 'page-start', qolDislikeHelperProfile: dislikeHelperProfile(), title: document.title, href: redactString(location.href), userAgent: navigator.userAgent, wasDiscarded: !!document.wasDiscarded, interaction: interactionState(), inspectorVersion: INSPECTOR_VERSION, contentScriptBuildId: INSPECTOR_CONTENT_BUILD, qolIdentity: passiveQolIdentity(), captureProfile: isQolWorkerPage() ? 'qol-worker-lite' : IS_IOS_WEBKIT ? 'ios-webkit-lightweight' : IS_MOBILE_LIGHTWEIGHT ? 'firefox-android-lightweight' : 'adaptive-lite' });
+    emit({ type: 'lifecycle', subtype: 'page-start', navigationType: (()=>{try{return performance.getEntriesByType('navigation')[0]?.type||null;}catch(_){return null;}})(), qolDislikeHelperProfile: dislikeHelperProfile(), title: document.title, href: redactString(location.href), userAgent: navigator.userAgent, wasDiscarded: !!document.wasDiscarded, interaction: interactionState(), inspectorVersion: INSPECTOR_VERSION, contentScriptBuildId: INSPECTOR_CONTENT_BUILD, qolIdentity: passiveQolIdentity(), captureProfile: isQolWorkerPage() ? 'qol-worker-lite' : IS_IOS_WEBKIT ? 'ios-webkit-lightweight' : IS_MOBILE_LIGHTWEIGHT ? 'firefox-android-lightweight' : 'adaptive-lite' });
     if (isQolWorkerPage()) emit({ type: 'performance', subtype: 'worker-capture-profile', workerRole: PAGE_ROLE, domObserver: false, resourceTiming: 'aggregated-with-outliers', interaction: interactionState() });
     emit({ type: 'lifecycle', subtype: 'network-connectivity', connectivity: connectionState(), interaction: interactionState() });
     setTimeout(() => { observeNativeTier('startup-settled'); loreFormWitness('startup-settled'); captureLightweightStateSnapshot('page-start', false, false).catch(() => {}); }, 1200);

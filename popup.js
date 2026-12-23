@@ -8,6 +8,7 @@ function status(text, bad = false) { const el = $('#status'); el.textContent = t
 async function refresh() {
   const { settings } = await msg({ type: 'SCI_GET_SETTINGS' });
   for (const key of ['recording','captureDom','capturePerformance','captureErrors','captureQolInternals']) if ($('#'+key)) $('#'+key).checked = !!settings[key];
+  $('#maxEvents').value = settings.maxEvents == null ? '' : String(settings.maxEvents);
   $('#recBadge').textContent = settings.recording ? 'REC' : 'PAUSED';
   $('#recBadge').className = `badge ${settings.recording ? 'on' : ''}`;
   const traceLevel = $('#qolTraceLevel');
@@ -185,3 +186,6 @@ $('#refreshSpicyChatTabs')?.addEventListener('click', async () => {
 $('#openSct').onclick = async () => { await msg({type:'SCI_OPEN_SCT'}); window.close(); };
 $('#openInspector').onclick = async () => { await msg({ type: 'SCI_OPEN_INSPECTOR' }); window.close(); };
 refresh().catch(e => status(e.message, true));
+
+$('#maxEvents').addEventListener('change',async e=>{const value=e.target.value?Number(e.target.value):null;if(value!==null&&!confirm('Enable automatic deletion of oldest unpinned events above this limit?')){await refresh();return;}try{await msg({type:'SCI_SET_SETTINGS',patch:{maxEvents:value}});await refresh();}catch(err){status(err.message,true);}});
+$('#storageCheck').addEventListener('click',async()=>{try{const r=await msg({type:'SCI_STORAGE_STATUS'});const mib=n=>n==null?'unknown':(n/1048576).toFixed(1)+' MiB';$('#storageStatus').textContent=`${r.total.toLocaleString()} stored events; origin usage ${mib(r.usage)}, estimated quota ${mib(r.quota)}.${r.quota>0&&r.usage/r.quota>=0.8?' Warning: estimated storage pressure. Export and free disk space.':''}`;}catch(err){status(err.message,true);}});

@@ -9,7 +9,7 @@
 <body class="popup">
   <header>
     <div>
-      <h1>SpicyChat Inspector <small id="version">v0.1.37</small></h1>
+      <h1>SpicyChat Inspector <small id="version">v0.1.38</small></h1>
       <p>Private diagnostics lab</p>
     </div>
     <span id="recBadge" class="badge">…</span>
@@ -20,6 +20,9 @@
     <input id="recording" type="checkbox">
   </label>
 
+  <section class="options"><h2>Recording storage</h2>
+  <label class="toggleRow compact"><span>Event retention</span><select id="maxEvents"><option value="">Unlimited (default)</option><option value="100000">100,000</option><option value="250000">250,000</option><option value="500000">500,000</option><option value="1000000">1 million</option><option value="2000000">2 million</option><option value="5000000">5 million</option></select></label>
+  <p id="storageStatus" class="markerHelp">Unlimited means no event-count pruning; disk capacity still applies.</p><button id="storageCheck" class="wide">Check storage usage</button></section>
   <section class="options" aria-labelledby="captureOptionsHeading">
     <h2 id="captureOptionsHeading">Capture options</h2>
     <label class="toggleRow compact"><span>DOM changes</span><input id="captureDom" type="checkbox"></label>

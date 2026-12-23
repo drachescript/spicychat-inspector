@@ -21,6 +21,7 @@ const SCI_DIAG = (() => {
       if (Object.keys(row).length) out.phases[k]=row;
     }
     for (const k of ['partsVerifiedThisAttempt','verifiedConversations','verifiedParts','stagedConversations','cacheHits','cacheMisses','pageIndex','retryCount','responseStatus','requestedPageLimit','observedRows','conversationIndex','totalConversations','temporaryEntryReferencesDiscarded','projectedTemporaryBytesDiscarded','liveHistoriesCheckpointed','reusedHistoriesProcessed','cancelToCleanupMs','compressedBytes']) if (number(p[k])!==null) out[k]=p[k];
+    if(['object.messages-array-max-10000'].includes(p.expectedStructure))out.expectedStructure=p.expectedStructure;
     for (const k of ['fresh','resumed','selectionReused','pendingDownloadReceipt','willRetry']) if (typeof p[k]==='boolean') out[k]=p[k];
     if(p.retainedHistoryCountScope==='processed-prefix-only') out.retainedHistoryCountScope=p.retainedHistoryCountScope;
     if(['messages-array','top-level-array','nested-messages-array','unknown','invalid-json','null','non-object','messages-missing','messages-null','messages-not-array'].includes(p.observedStructure))out.observedStructure=p.observedStructure;
@@ -102,6 +103,121 @@ const SCI_DIAG = (() => {
     }
     out.backgroundJobCount=out.backgroundJobs.length;out.backgroundJobs=out.backgroundJobs.slice(0,100);return out;
   }
+  // These are local recording references, not native message, account or job IDs.
+  const evidenceId=e=>Number.isSafeInteger(e?.id)&&e.id>0?e.id:null;
+  const failureFields=['failureClass','responseStatus','pageIndex','retryCount','requestedPageLimit','expectedStructure','observedStructure','observedRows','willRetry','conversationIndex','totalConversations','stagedConversations','verifiedConversations','verifiedParts'];
+  const failureDetail=p=>{
+    const x={};
+    for(const k of failureFields){
+      const v=p[k];
+      if(k==='responseStatus'){if(Number.isInteger(v)&&(v===0||v>=100&&v<=599))x[k]=v;}
+      else if(['failureClass','expectedStructure','observedStructure'].includes(k)){if(typeof v==='string')x[k]=v;}
+      else if(k==='willRetry'){if(typeof v==='boolean')x[k]=v;}
+      else if(Number.isSafeInteger(v)&&v>=0)x[k]=v;
+    }
+    return x;
+  };
+  const detailAgrees=(a,b)=>failureFields.every(k=>a[k]===undefined||b[k]===undefined||a[k]===b[k]);
+  const failureOperation={'speed-history-failure':'retrieve-history','speed-discovery-request-failure':'discover-conversations'};
+  const sourceOperation=e=>e.operation||e.payload?.operation;
+  function tokenEndpoint(e){
+    if(e.type!=='network'||!['fetch-response','xhr-response'].includes(e.subtype)||e.method!=='POST')return false;
+    try{const u=new URL(e.finalUrl||e.url||e.requestedUrl);return u.origin==='https://auth.spicychat.ai'&&u.pathname==='/oauth2/token';}catch{return false;}
+  }
+  function speedFailureEvidence(local,r,next,compact){
+    const inTimePage=e=>e.pageId===r.pageId&&ts(e)>=r.startTs&&ts(e)<next&&ts(e)<=(r.endTs??Infinity);
+    const window=e=>inTimePage(e)&&Number.isSafeInteger(r._speedTabId)&&e.tabId===r._speedTabId;
+    const isCandidate=e=>e.type==='qol'&&e.feature==='research-export'&&
+      (Object.hasOwn(failureOperation,e.subtype)||
+        e.subtype==='phase-boundary'&&['speed-interruption','speed-cancelled'].includes(e.payload?.phase)||
+        e.subtype==='phase-outlier'&&Object.values(failureOperation).includes(sourceOperation(e))&&['failed','aborted','stopped','interrupted','cancelled'].includes(e.outcome||e.payload?.outcome));
+    // Require an observed run's same top document, tab and trace group. A legacy
+    // unscoped row remains raw evidence; it never supplies another run's cause.
+    const groups=new Map();let unscoped=0,duplicates=0,conflicts=0;
+    for(const e of local){
+      if(!isCandidate(e)||!inTimePage(e))continue;
+      if(Number.isSafeInteger(e.tabId)&&Number.isSafeInteger(r._speedTabId)&&e.tabId!==r._speedTabId)continue;
+      if(r._qolSession&&traceGroup(e)&&traceGroup(e)!==r._qolSession)continue;
+      if(!window(e)||!r._qolSession||traceGroup(e)!==r._qolSession||
+        e.sourceTs!==ts(e)||!Number.isSafeInteger(e.traceSeq)||e.traceSeq<1){unscoped++;continue;}
+      const p=compact(e),row={ts:ts(e),eventId:evidenceId(e),traceSeq:e.traceSeq,subtype:e.subtype,
+        ...(p.phase?{phase:p.phase}:{}),...(Object.hasOwn(failureOperation,e.subtype)?{operation:failureOperation[e.subtype]}:e.subtype==='phase-outlier'?{operation:sourceOperation(e)}:{}),
+        ...(e.subtype==='phase-outlier'?{outcome:e.outcome||p.outcome,durationMs:number(e.durationMs)??number(p.durationMs)}:{}),...failureDetail(p)};
+      const sig=JSON.stringify({...row,eventId:null}),old=groups.get(e.traceSeq);
+      if(old){old.count++;if(old.sig!==sig)old.conflict=true;else if(row.eventId!==null&&(old.row.eventId===null||row.eventId<old.row.eventId))old.row.eventId=row.eventId;}
+      else groups.set(e.traceSeq,{row,sig,count:1,conflict:false});
+    }
+    const rows=[];
+    for(const g of groups.values()){if(g.conflict){conflicts++;continue;}duplicates+=g.count-1;rows.push(g.row);}
+    rows.sort((a,b)=>a.ts-b.ts||a.traceSeq-b.traceSeq);
+    const failures=rows.filter(x=>Object.hasOwn(failureOperation,x.subtype)),outliers=rows.filter(x=>x.subtype==='phase-outlier'),interruptions=rows.filter(x=>x.subtype==='phase-boundary');
+    // Exact source time is necessary but insufficient. Require a unique failed
+    // operation and a unique non-retried dedicated failure with matching fields.
+    // Never use arrival order or a nearest-neighbor timing heuristic.
+    const joins=new Map(),linkedOutliers=[],byOperationTime=new Map(),outlierCounts=new Map();
+    const timeKey=x=>JSON.stringify([x.operation,x.ts]);
+    for(const f of failures)if(f.willRetry===false){const k=timeKey(f),a=byOperationTime.get(k)||[];a.push(f);byOperationTime.set(k,a);}
+    for(const o of outliers){const k=timeKey(o);outlierCounts.set(k,(outlierCounts.get(k)||0)+1);}
+    const tokenResponses=local.filter(e=>window(e)&&tokenEndpoint(e)&&Number.isInteger(e.status)&&e.status>=200&&e.status<300).sort((a,b)=>ts(a)-ts(b));
+    const tokenLowerBound=t=>{let l=0,h=tokenResponses.length;while(l<h){const m=(l+h)>>>1;if(ts(tokenResponses[m])<t)l=m+1;else h=m;}return l;};
+    for(const o of outliers){
+      const key=timeKey(o),candidates=byOperationTime.get(key)||[];
+      const unique=!conflicts&&candidates.length===1&&outlierCounts.get(key)===1&&o.outcome==='failed';
+      const f=unique&&detailAgrees(o,candidates[0])?candidates[0]:null;
+      let tokenActivity=null;
+      if(f&&(f.failureClass==='session-changed'||f.failureClass==='account-changed')&&o.durationMs!==null){
+        const matches=new Map();
+        for(let i=tokenLowerBound(o.ts-o.durationMs);i<tokenResponses.length&&ts(tokenResponses[i])<=o.ts;i++){
+          const e=tokenResponses[i];
+          const key=JSON.stringify([e.requestId??null,e.requestStartedAt??null,e.responseReceivedAt??ts(e),e.status]);
+          const old=matches.get(key);if(!old||evidenceId(e)!==null&&evidenceId(e)<(evidenceId(old)??Infinity))matches.set(key,e);
+        }
+        const observations=[...matches.values()].sort((a,b)=>ts(a)-ts(b));
+        tokenActivity={status:observations.length?'successful-token-endpoint-response-observed':'not-observed-in-interval',count:observations.length,
+          recent:observations.slice(-10).map(e=>({eventId:evidenceId(e),status:e.status,ts:ts(e),beforeFailureMs:o.ts-ts(e)})),
+          accountIdentity:'unavailable',bearerRotation:'unverified',note:'Same-document token endpoint response during the measured operation. Token rotation and account identity are not established.'};
+      }
+      const a={...o,...(f?failureDetail(f):{}),association:f?'unique-same-stream-operation-time':unique?'conflicting-fields':candidates.length||conflicts?'ambiguous':'dedicated-failure-not-observed',
+        failureEventId:f?.eventId??null,failureTraceSeq:f?.traceSeq??null,...(tokenActivity?{tokenActivity}:{})};
+      if(f)joins.set(f.traceSeq,a);
+      linkedOutliers.push(a);
+    }
+    // The interruption is a separate phase boundary. Join only when the
+    // producer repeated an explicit category and all comparable fields agree.
+    const interruptionCount=interruptions.filter(x=>x.phase==='speed-interruption').length;
+    const linkedInterruptions=interruptions.map(b=>{
+      const candidates=!conflicts&&b.phase==='speed-interruption'&&interruptionCount===1?failures.filter(f=>f.ts<=b.ts&&f.willRetry===false&&f.failureClass&&f.failureClass===b.failureClass&&detailAgrees(b,f)):[];
+      const f=candidates.length===1?candidates[0]:null;
+      return {...b,association:f?'unique-agreeing-terminal-failure':b.phase==='speed-cancelled'?'cancellation-boundary':candidates.length||conflicts||interruptionCount>1?'ambiguous':'dedicated-failure-not-observed',failureEventId:f?.eventId??null,failureTraceSeq:f?.traceSeq??null,
+        outlierEventId:f?joins.get(f.traceSeq)?.eventId??null:null};
+    });
+    return {schemaVersion:1,unscoped,duplicateCopies:duplicates,conflictingIdentities:conflicts,historyFailureObservations:failures.filter(f=>f.subtype==='speed-history-failure').length,
+      discoveryFailureObservations:failures.filter(f=>f.subtype==='speed-discovery-request-failure').length,
+      interruptionObservations:interruptions.length,linkedOutliers:linkedOutliers.filter(x=>x.association==='unique-same-stream-operation-time').length,
+      recentFailures:failures.slice(-20),recentOutliers:linkedOutliers.slice(-20),recentInterruptions:linkedInterruptions.slice(-20),
+      note:'Only unique same-document/tab/trace observations are correlated. Retry failures, interruption boundaries and operation outliers are separate evidence and must not be added. A token endpoint response is temporal evidence only.'};
+  }
+  // Independent retained marker inventory for partial Viewer samples and old
+  // exports with no retained run start. This does not manufacture a run.
+  function retainedSpeedFailures(events,compact){
+    const groups=new Map();let unscoped=0,duplicates=0,conflicts=0;
+    for(const e of events){
+      if(e.type!=='qol'||e.feature!=='research-export'||!(Object.hasOwn(failureOperation,e.subtype)||e.subtype==='phase-boundary'&&['speed-interruption','speed-cancelled'].includes(e.payload?.phase)))continue;
+      const group=traceGroup(e);
+      if(!group||!e.pageId||!Number.isSafeInteger(e.tabId)||!ts(e)||e.sourceTs!==ts(e)||!Number.isSafeInteger(e.traceSeq)||e.traceSeq<1){unscoped++;continue;}
+      const p=compact(e),row={ts:ts(e),eventId:evidenceId(e),traceSeq:e.traceSeq,subtype:e.subtype,...(p.phase?{phase:p.phase}:{}),...failureDetail(p)};
+      const key=JSON.stringify([e.tabId,e.pageId,group,e.traceSeq]),sig=JSON.stringify({...row,eventId:null}),g=groups.get(key);
+      if(g){g.count++;if(g.sig!==sig)g.conflict=true;else if(row.eventId!==null&&(g.row.eventId===null||row.eventId<g.row.eventId))g.row.eventId=row.eventId;}
+      else groups.set(key,{row,sig,count:1,conflict:false});
+    }
+    const rows=[];
+    for(const g of groups.values()){if(g.conflict){conflicts++;continue;}duplicates+=g.count-1;rows.push(g.row);}
+    rows.sort((a,b)=>a.ts-b.ts||a.traceSeq-b.traceSeq);
+    return {schemaVersion:1,markers:rows.length,unscoped,duplicateCopies:duplicates,conflictingIdentities:conflicts,
+      historyFailures:rows.filter(r=>r.subtype==='speed-history-failure').length,discoveryFailures:rows.filter(r=>r.subtype==='speed-discovery-request-failure').length,
+      interruptions:rows.filter(r=>r.phase==='speed-interruption').length,cancellations:rows.filter(r=>r.phase==='speed-cancelled').length,recent:rows.slice(-20),
+      note:'Retained categorical markers, including those without a run start in this sample. Counts overlap the scoped run report. No run, terminal outcome or account change is inferred from a standalone marker.'};
+  }
   function enrichResearch(events,runs,compact) {
     const jobs=backgroundIntervals(events), byPage=new Map();
     const selected=runs.slice(-20);const ids=new Set(selected.filter(r=>r.kind==='speed').map(r=>r.pageId));
@@ -110,7 +226,7 @@ const SCI_DIAG = (() => {
       if(r.kind!=='speed'||r.structured?.association!=='unique-document-run-window')continue;
       const next=runs.find(x=>x.pageId===r.pageId&&x.startTs>r.startTs)?.startTs??Infinity;
       const local=byPage.get(r.pageId)||[],seen=new Set(),rows=[];
-      for(const e of local){if(isCriticalSpeed(e))continue;if(r._qolSession&&traceGroup(e)!==r._qolSession)continue;if(e.type!=='qol'||e.feature!=='research-export'||e.pageId!==r.pageId||!speedEvents.has(e.subtype)||ts(e)<r.startTs||ts(e)>=next||ts(e)>(r.endTs??Infinity))continue;
+      for(const e of local){if(isCriticalSpeed(e))continue;if(Number.isSafeInteger(r._speedTabId)&&Number.isSafeInteger(e.tabId)&&r._speedTabId!==e.tabId)continue;if(r._qolSession&&traceGroup(e)!==r._qolSession)continue;if(e.type!=='qol'||e.feature!=='research-export'||e.pageId!==r.pageId||!speedEvents.has(e.subtype)||ts(e)<r.startTs||ts(e)>=next||ts(e)>(r.endTs??Infinity))continue;
         const p=compact(e),key=JSON.stringify([e.subtype,ts(e),e.traceSeq??null,p]);if(seen.has(key))continue;seen.add(key);rows.push({ts:ts(e),subtype:e.subtype,...p});}
       const critical=r._criticalSpeedRows||[];
       for(const {e,p} of critical)rows.push({ts:ts(e),subtype:e.subtype,...p});
@@ -131,6 +247,20 @@ const SCI_DIAG = (() => {
       const commits=rows.filter(x=>x.subtype==='speed-part-verified'),partGroups=new Map();
       for(const c of commits){if(!Number.isSafeInteger(c.partNumber)||c.partNumber<1)continue;const a=partGroups.get(c.partNumber)||[];a.push(c);partGroups.set(c.partNumber,a);}
       const committedParts=[...partGroups.values()].filter(a=>a.length===1).map(a=>a[0]);
+      const failureEvidence=speedFailureEvidence(local,r,next,compact);
+      // Preserve the existing generic list while enriching only uniquely joined
+      // failed outliers. Match the actual trace sequence and timestamp.
+      const outlierBySeq=new Map(failureEvidence.recentOutliers.map(x=>[x.traceSeq,x]));
+      r.structured.recentFailureOutliers=r.structured.recentFailureOutliers.map(x=>{
+        const y=outlierBySeq.get(x.traceSeq);
+        if(!y||y.ts!==x.ts||y.operation!==x.operation||y.association!=='unique-same-stream-operation-time')return x;
+        return {...x,...failureDetail(y),eventId:y.eventId,failureEventId:y.failureEventId,association:y.association,...(y.tokenActivity?{tokenActivity:y.tokenActivity}:{})};
+      });
+      r.structured.speedFailureEvidence=failureEvidence;
+      if(p&&r.structured.reportedVerifiedConversations==null&&Number.isSafeInteger(p.verifiedConversations)&&p.verifiedConversations>=0){
+        r.structured.reportedVerifiedConversations=p.verifiedConversations;
+        r.structured.reportedVerifiedConversationsSource='speed-terminal-completion';
+      }
       r.structured.speedDetails={criticalDelivery:criticalDelivery(critical),partCommitMarkers:commits.length,uniquelyObservedPartCommits:committedParts.length,ambiguousCommitParts:[...partGroups.values()].filter(a=>a.length>1).length,partCommits:committedParts.slice(-100),terminalMarker:terminalAccepted?'matched':terminal?'conflicting':'not-uniquely-observed',configuration:config,selectionReused:discovery?.selectionReused??cleanup?.selectionReused??null,cacheHits:discovery?.cacheHits??null,cacheMisses:discovery?.cacheMisses??null,verifiedPartsThisAttempt:p?.partsVerifiedThisAttempt??null,cumulativeVerifiedParts:p?.verifiedParts??null,cumulativeVerifiedConversations:p?.verifiedConversations??null,stagedConversations:p?.stagedConversations??null,expandedHistoryPageObservations:expanded.length,expandedHistoryRecent:expanded.slice(-20),historyFailureObservations:rows.filter(x=>x.subtype==='speed-history-failure').length,discoveryFailureObservations:rows.filter(x=>x.subtype==='speed-discovery-request-failure').length,aggregateMetrics: Object.fromEntries(Object.entries(phases).filter(([k])=>!k.includes('.'))),scopedMetrics:metricsByScope(phases),cancelRequests:cancel.length,lastCancelRequest:cancel.at(-1)??null,cleanup,phaseIntervals:interval,archiveAssemblyIntervals:archive.slice(-20),unresolvedBackgroundIntervals:jobs.unresolved,note:'Resource-summary first/last times are observation times, not request-start timestamps. Counts are retained observations, not exhaustive inventories. Scoped and legacy metrics overlap; do not add them. Fetch/body-read includes browser scheduling. Background job overlap is temporal within this recording, not causality or cross-profile coverage. Cleanup is not GC, native quiescence or reclaimed RAM; histories cover the processed prefix. Archive intervals may overlap retrieval.'};
     }
   }
@@ -286,5 +416,5 @@ const SCI_DIAG = (() => {
     const summaries=featureEvidence(events.filter(e=>e.feature==='exact-message-counts')).features.find(f=>f.feature==='exact-message-counts');
     return {detailed,aggregated,aggregateMarkers,failed,unknown,timedRequests,totalMs:timedRequests?totalMs:null,meanMs:timedRequests?totalMs/timedRequests:null,maxMs,ratingSummaries:summaries?.observed??0,latestRatingSummary:summaries?.recent.at(-1)??null,note:'Retained QoL background lookup observations, not unique global requests. HTTP success does not establish a usable rating. No rating values, bot IDs or response bodies collected. Missing summaries mean rating availability and response size are unknown.'};
   }
-  return {compactResearch,enrichResearch,quotaHistory,generationLifecycle,counterRecovery,compactFeature,featureEvidence,isCriticalSpeed,isCriticalNormal,criticalSpeedEvidence,criticalDelivery,compactLookupNetwork,lookupEvidence,traceGroup,featureCompatibility,compatibilityReport};
+  return {compactResearch,enrichResearch,retainedSpeedFailures,quotaHistory,generationLifecycle,counterRecovery,compactFeature,featureEvidence,isCriticalSpeed,isCriticalNormal,criticalSpeedEvidence,criticalDelivery,compactLookupNetwork,lookupEvidence,traceGroup,featureCompatibility,compatibilityReport};
 })();

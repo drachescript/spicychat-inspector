@@ -1,7 +1,7 @@
 /* Source stamps are observations, not a retrospective installation lookup. */
 (function(root){
   'use strict';
-  const EXPORTER_VERSION='0.1.37';
+  const EXPORTER_VERSION='0.1.38';
   const valid=v=>typeof v==='string'&&/^\d{1,5}\.\d{1,5}\.\d{1,5}$/.exec(v)?.[0]===v;
   const stamp=(v,b,kind)=>valid(v)&&typeof b==='string'&&b===`sci-${kind}-${v}-source-v1`?v:null;
   function content(e){return stamp(e?.recordingProducerVersion,e?.recordingProducerBuild,'content');}
@@ -53,5 +53,12 @@
       else{x.observerBatches++;const c=number(e.stats?.observerCallbacks),w=number(e.stats?.inspectorObserverWallMs);if(c!==null)x.observerCallbacks=(x.observerCallbacks??0)+c;if(w!==null)x.observerWallMs=(x.observerWallMs??0)+w;}
     }return {versions:[...groups.values()].sort((a,b)=>String(a.version).localeCompare(String(b.version))),note:'Exact content source stamps only; unknown is not the installed version. Retained event workloads differ; no causal or CPU inference.'};
   }
-  const api={EXPORTER_VERSION,valid,content,bridge,actual,collector,performanceByProducer};if(typeof module==='object'&&module.exports)module.exports=api;else root.SCIRuntimeVersion=api;
+  function warnings(evidence){
+    const c=evidence?.runtimeConsistency;if(!c)return [];
+    const result=[];for(const [relationship,r] of Object.entries(c.relationships||{})){
+      if(!r.mismatchRows)continue;const status=r.lastComparableTs===null?'latest-unknown':r.latestComparableMismatchRows>0?(r.latestComparableMatchRows>0?'latest-mixed':'latest-mismatch'):'historical-only';
+      result.push({code:'runtime-source-mismatch-'+relationship,expected:0,actual:r.mismatchRows,relationship,status,firstMismatchTs:r.firstMismatchTs,lastMismatchTs:r.lastMismatchTs,lastComparableTs:r.lastComparableTs,detail:'Retained source-stamped relationship; latest comparable rows are not a live installation check.'});
+    }if(c.installedExporterMismatch===true)result.push({code:'runtime-installed-exporter-mismatch',expected:evidence.exporterVersion,actual:evidence.installedVersionAtExport,status:'export-time-mismatch',detail:'Installed manifest differs from exporter source.'});return result;
+  }
+  const api={EXPORTER_VERSION,valid,content,bridge,actual,collector,performanceByProducer,warnings};if(typeof module==='object'&&module.exports)module.exports=api;else root.SCIRuntimeVersion=api;
 })(globalThis);
