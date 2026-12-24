@@ -48,10 +48,15 @@ def version_tuple(value):
     return parts
 
 
+def heading_version(value):
+    # The browser manifest remains strictly numeric; release notes may use v.
+    return value.strip().removeprefix("v")
+
+
 def changelog_section(data, version):
     matches = list(re.finditer(r"(?m)^##[ \t]+([^\r\n]+)[ \t]*$", data))
-    require(matches and matches[0].group(1).strip() == version, "Latest changelog section does not match manifest")
-    require(sum(m.group(1).strip() == version for m in matches) == 1, "Missing or duplicate current changelog heading")
+    require(matches and heading_version(matches[0].group(1)) == version, "Latest changelog section does not match manifest")
+    require(sum(heading_version(m.group(1)) == version for m in matches) == 1, "Missing or duplicate current changelog heading")
     section = data[matches[0].start():matches[1].start() if len(matches) > 1 else len(data)].strip()
     require(len(section.splitlines()) > 1, "Empty current changelog section")
     return section + "\n"
@@ -65,6 +70,15 @@ RUNTIME_STAMPS = {
 }
 
 
+def runtime_stamp_pattern(template, version):
+    expected = re.escape(template.format(version=version))
+    # A source build revision is independent of the browser release version.
+    # Accept a positive canonical revision, never an arbitrary build identifier.
+    if template.endswith("-source-v1"):
+        expected = expected[:-1] + r"[1-9][0-9]*"
+    return expected
+
+
 def check_runtime_stamps(files, version):
     """Reject source or packaged runtime/manifest mismatches before publishing."""
     for name, fields in RUNTIME_STAMPS.items():
@@ -73,7 +87,7 @@ def check_runtime_stamps(files, version):
         for field, template in fields.items():
             pattern = r"(?m)^\s*const\s+" + re.escape(field) + r"\s*=\s*(['\"])([^'\"\r\n]+)\1\s*;"
             found = re.findall(pattern, source)
-            require(len(found) == 1 and found[0][1] == template.format(version=version),
+            require(len(found) == 1 and re.fullmatch(runtime_stamp_pattern(template, version), found[0][1]) is not None,
                     f"Runtime version mismatch: {name}: {field}")
     for name in ("popup.html", "inspector.html"):
         require(name in files, f"Missing runtime version UI: {name}")

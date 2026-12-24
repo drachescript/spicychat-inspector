@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 
 from build_inspector import (ROOT, NAME, RUNTIME_STAMPS, check_runtime_stamps,
-                             changelog_section, require, version_tuple)
+                             changelog_section, heading_version, require, runtime_stamp_pattern, version_tuple)
 from normalize_manifest import canonical_bytes
 
 UI = ("popup.html", "inspector.html")
@@ -41,7 +41,7 @@ def repair(root=ROOT):
 
     match = re.search(r"(?m)^##[ \t]+([^\r\n]+)[ \t]*$", log)
     require(match is not None, "Missing previous changelog heading")
-    previous = match.group(1).strip()
+    previous = heading_version(match.group(1))
     require(version_tuple(previous) < version_tuple(target),
             "Only forward manifest-only bumps qualify for automatic repair")
     changelog_section(log, previous)
@@ -61,7 +61,7 @@ def repair(root=ROOT):
             and {k: v for k, v in baseline.items() if k != "version"}
             == {k: v for k, v in manifest.items() if k != "version"},
             "Manifest changed beyond the version")
-    require(not re.search(r"(?m)^##[ \t]+" + re.escape(target) + r"[ \t]*$", log),
+    require(not re.search(r"(?m)^##[ \t]+v?" + re.escape(target) + r"[ \t]*$", log),
             "Target changelog heading already exists")
 
     updated = {}
@@ -69,11 +69,13 @@ def repair(root=ROOT):
         result = raw
         if name in RUNTIME_STAMPS:
             for field, template in RUNTIME_STAMPS[name].items():
-                old = template.format(version=previous).encode()
-                new = template.format(version=target).encode()
+                old = runtime_stamp_pattern(template, previous).encode()
+                # Change only the release version, retaining the source revision.
+                previous_bytes = previous.encode()
+                target_bytes = target.encode()
                 pattern = (rb"(?m)^(\s*const\s+" + re.escape(field.encode())
-                           + rb"\s*=\s*['\"])" + re.escape(old) + rb"(['\"]\s*;)")
-                result, n = re.subn(pattern, lambda m: m[1] + new + m[2], result)
+                           + rb"\s*=\s*['\"])(" + old + rb")(['\"]\s*;)")
+                result, n = re.subn(pattern, lambda m: m[1] + m[2].replace(previous_bytes, target_bytes, 1) + m[3], result)
                 require(n == 1, f"Unexpected version declaration: {name}: {field}")
         else:
             marker = b'id="version">v' + previous.encode() + b'</small>'

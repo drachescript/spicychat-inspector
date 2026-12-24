@@ -57,6 +57,23 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(repair(self.root), [])
         self.assertEqual(self.snapshot(), before)
 
+    def test_prefixed_heading_and_revision_are_valid(self):
+        self.manifest["version"] = "0.1.34"
+        self.write_manifest()
+        (self.root / "CHANGELOG.md").write_text("## v0.1.34\n- Previous release.\n")
+        for name in ("content.js", "bridge.js", "background.js"):
+            p = self.root / name
+            p.write_text(p.read_text().replace("-source-v1", "-source-v2"))
+        self.assertEqual(repair(self.root), [])
+        self.git("add", ".")
+        self.git("commit", "-qm", "revision two")
+        self.git("tag", "-f", "v0.1.34")
+        self.manifest["version"] = "0.1.35"
+        self.write_manifest()
+        self.assertEqual(len(repair(self.root)), 7)
+        self.assertIn("sci-content-0.1.35-source-v2", (self.root / "content.js").read_text())
+        self.assertEqual(repair(self.root), [])
+
     def test_committed_bump(self):
         self.git("add", "manifest.json")
         self.git("commit", "-qm", "manifest only")

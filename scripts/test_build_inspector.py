@@ -14,7 +14,8 @@ class ReleaseTests(unittest.TestCase):
 
     def test_changelog(self):
         self.assertEqual(changelog_section("## 0.1.22\n- current\n\n## 0.1.21\n- old\n", "0.1.22"), "## 0.1.22\n- current\n")
-        for value in ("## 0.1.21\n- old", "## 0.1.22\n", "## 0.1.22\n- a\n## 0.1.22\n- b"):
+        self.assertEqual(changelog_section("## v0.1.22\n- current\n", "0.1.22"), "## v0.1.22\n- current\n")
+        for value in ("## 0.1.21\n- old", "## 0.1.22\n", "## 0.1.22\n- a\n## 0.1.22\n- b", "## v0.1.22\n- a\n## 0.1.22\n- b"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 changelog_section(value, "0.1.22")
 
@@ -32,6 +33,16 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 modified = dict(files)
                 modified[name] = modified[name].replace(version.encode(), b"9.9.9")
+                check_runtime_stamps(modified, version)
+
+    def test_source_revision_guard(self):
+        version = source_version(ROOT)[0]["version"]
+        files = {name: (ROOT / name).read_bytes() for name in (*RUNTIME_STAMPS, "popup.html", "inspector.html")}
+        for invalid in (b"source-v0", b"source-v02", b"source-vx"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                modified = dict(files)
+                import re
+                modified["content.js"] = re.sub(rb"source-v[1-9][0-9]*", invalid, files["content.js"], count=1)
                 check_runtime_stamps(modified, version)
 
     def test_both_current_packages_and_determinism(self):

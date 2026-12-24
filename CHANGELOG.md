@@ -1,7 +1,6 @@
-## v0.1.38 
+## 0.1.38
 - Extended scanner schema 1 reporting and December 21 reference baseline.
 - Passive sync error and recovery evidence classification; native causes require explicit markers.
-- Version aligned to requested 0.1.38 from supplied 0.1.40 package.
 - Added shared scanner legacy-counter reporting and privacy-bounded structured v1 scanner diagnostics for request, wait, cache/reuse, checkpoint, candidate, ranking, sync, and first-recommendation timing.
 - Added raw/compact report parity, forwarding-copy deduplication and conflict handling.
 - Added ranked route-step optimization leads and hidden My Chats 2-second DOM batches, preserving aggregate counts and lifecycle flushes.
