@@ -1622,6 +1622,15 @@ function toolkitObserverReport(batches){
   return {sampledBatches,groups:[...groups.values()].map(r=>({...r,candidateWallMs:Math.round(r.candidateWallMs*1000)/1000,inspectionWallMs:Math.round(r.inspectionWallMs*1000)/1000})),note:'Nested mutation callback wall-time only; visibility is sampled at batch flush, not each callback. Includes timing overhead/scheduling, not CPU; not added to observer totals. Initial seed and generation follow-up inspections are outside these counters. Legacy batches lack measurements.'};
 }
 function compactVersionProjection(e) {
+  const out=compactVersionProjectionInner(e);
+  if(out) for(const kind of ['recording','bridge','receiver']){
+    const v=e[kind+'ProducerVersion'],b=e[kind+'ProducerBuild'],source=kind==='recording'?'content':kind;
+    if(SCIRuntimeVersion.valid(v)&&[1,2].some(n=>b===`sci-${source}-${v}-source-v${n}`)){out[kind+'ProducerVersion']=v;out[kind+'ProducerBuild']=b;}
+  }
+  if(out&&SCIRuntimeVersion.valid(e.installedVersionAtReceipt))out.installedVersionAtReceipt=e.installedVersionAtReceipt;
+  return out;
+}
+function compactVersionProjectionInner(e) {
 
   if(SCI_SCANNER.isEvent(e))return decorateCompactProjection(e,SCI_SCANNER.safeEvent({type:e.type,subtype:e.subtype,feature:e.feature,id:e.id,ts:e.ts,sourceTs:e.sourceTs,receivedAt:e.receivedAt,pageId:e.pageId,tabId:e.tabId,pageUrl:e.pageUrl,traceSeq:e.traceSeq,qolTraceGroup:e.qolTraceGroup,traceProtocol:e.traceProtocol,qolVersion:e.qolVersion,recordingProducerVersion:e.recordingProducerVersion,recordingProducerBuild:e.recordingProducerBuild,payload:SCI_SCANNER.payload(e)}));
   if(e.type==='counter-maintenance')return SCI_MAINTENANCE.retainedProjection(e,true)||{type:'counter-maintenance',subtype:'invalid',ts:Number.isSafeInteger(e.ts)?e.ts:null};
@@ -1667,10 +1676,10 @@ function compactVersionProjection(e) {
       ...(/^(?:chat-export|chat-export-job|chat-export-manager)$/.test(e.feature||'') ? Object.fromEntries(['pages','expectedCount','rawUniqueCount','duplicateRawRows','missingRawIds','filteredCount','elapsedMs','requestMs','networkMs','retries','authRefreshes','checkpointMs','reusedMessages','newMessages','compressionMs','serializationMs'].filter(k=>typeof e.payload[k]==='number'&&Number.isFinite(e.payload[k])&&e.payload[k]>=0).map(k=>[k,e.payload[k]])) : {})
     } : undefined)
   });}
-  if (e.type === 'lifecycle' && e.subtype === 'page-start') return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, qolDislikeHelperProfile:e.qolDislikeHelperProfile, inspectorVersion:e.inspectorVersion, navigationType:['navigate','reload','back_forward','prerender'].includes(e.navigationType)?e.navigationType:null, wasDiscarded:e.wasDiscarded===true, href:e.href, pageUrl:e.pageUrl || e.url });
+  if (e.type === 'lifecycle' && e.subtype === 'page-start') return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, qolDislikeHelperProfile:e.qolDislikeHelperProfile, inspectorVersion:e.inspectorVersion, navigationType:['navigate','reload','back_forward','prerender'].includes(e.navigationType)?e.navigationType:null, wasDiscarded:typeof e.wasDiscarded==='boolean'?e.wasDiscarded:undefined, href:e.href, pageUrl:e.pageUrl || e.url });
   if (e.type === 'lifecycle' && e.subtype === 'route-change') return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.to || e.url, from:e.from, to:e.to };
   if (e.type === 'lifecycle' && ['visibility-change','window-focus','window-blur'].includes(e.subtype)) return {type:e.type,subtype:e.subtype,ts:e.ts,pageId:e.pageId,tabId:e.tabId,visibilityState:e.visibilityState || e.interaction?.visibilityState,pageUrl:e.pageUrl||e.url};
-  if (e.type === 'lifecycle' && /^(page-show|page-hide|page-freeze|page-resume)$/.test(e.subtype || '')) return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, persisted:typeof e.persisted==='boolean'?e.persisted:undefined, wasDiscarded:typeof e.wasDiscarded==='boolean'?e.wasDiscarded:undefined, pageUrl:e.pageUrl||e.url, ...(Object.hasOwn(e,'deliveryBeforeDeparture')?{deliveryBeforeDeparture:e.deliveryBeforeDeparture==null?null:SCI_REPORT.departureSample(e)||{invalid:true}}:{}) });
+  if (e.type === 'lifecycle' && /^(page-show|page-hide|page-freeze|page-resume|browser-discard-state)$/.test(e.subtype || '')) return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole, persisted:typeof e.persisted==='boolean'?e.persisted:undefined, wasDiscarded:typeof e.wasDiscarded==='boolean'?e.wasDiscarded:undefined, pageUrl:e.pageUrl||e.url, ...(e.deliveryAfterRestore?{deliveryAfterRestore:SCI_REPORT.selfSample(e.deliveryAfterRestore)}:{}), ...(Object.hasOwn(e,'deliveryBeforeDeparture')?{deliveryBeforeDeparture:e.deliveryBeforeDeparture==null?null:SCI_REPORT.departureSample(e)||{invalid:true}}:{}) });
   if (e.type === 'performance' && e.subtype === 'page-pressure') return decorateCompactProjection(e, { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.url, reason:e.reason, inspectorSelfSample:SCI_REPORT.selfSample(e.inspectorSelfSample), generationResearch:SCIGenerationResearch.project(e.generationResearch), pressureSampleMode:e.pressureSampleMode, pressureSamplerVersion:e.pressureSamplerVersion, pressureCacheDecision:e.pressureCacheDecision, cachedMeasurementAgeMs:e.cachedMeasurementAgeMs, relatedRequestId:e.relatedRequestId, generationResponseTs:e.generationResponseTs, backendDurationMs:e.backendDurationMs, actualDelayMs:e.actualDelayMs, coalescedGenerations:e.coalescedGenerations, spikeId:e.spikeId, domElements:e.domElements, mountedMessages:e.mountedMessages, mountedMessageKind:e.mountedMessageKind, jsHeapUsedBytes:e.jsHeapUsedBytes, jsHeapTotalBytes:e.jsHeapTotalBytes, resourceEntries:e.resourceEntries, resourceTimingCapacityHint:e.resourceTimingCapacityHint });
   if (e.type === 'performance' && e.subtype === 'resource-timing-buffer-full') return { type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.url, configuredSize:e.configuredSize, resourceEntries:e.resourceEntries, clearAttempted:e.clearAttempted, cleared:e.cleared, clearError:e.clearError, occurrence:e.occurrence, suppressedSinceLast:e.suppressedSinceLast };
   if (e.type === 'dom' && e.subtype === 'mutation-batch') return decorateCompactProjection(e, { loreEditorLegacy:loreEditorLegacySample(e),type:e.type, subtype:e.subtype, ts:e.ts, pageId:e.pageId, tabId:e.tabId, pageRole:e.pageRole||null, pageUrl:e.pageUrl || e.url, stats:{ batchTargetMs:e.stats?.batchTargetMs,batchObservedMs:e.stats?.batchObservedMs,totalMutations:e.stats?.totalMutations||0, qolRelated:e.stats?.qolRelated||0, qolOwned:e.stats?.qolOwned||0, noOp:e.stats?.noOp||0, researchStatusMutations:e.stats?.researchStatusMutations||0, messageNodesAdded:e.stats?.messageNodesAdded||0, messageNodesRemoved:e.stats?.messageNodesRemoved||0, mountedMessages:e.stats?.mountedMessages, observerCallbacks:e.stats?.observerCallbacks, toolkitObserver:toolkitObserverProjection(e.stats?.toolkitObserver), replyTextChecksCoalesced:e.stats?.replyTextChecksCoalesced, fastSnapshotCacheHits:e.stats?.fastSnapshotCacheHits, hiddenReplyCheckPassesSkipped:e.stats?.hiddenReplyCheckPassesSkipped, fastPatternCacheHits:e.stats?.fastPatternCacheHits, inspectorObserverMs:e.stats?.inspectorObserverMs, inspectorObserverWallMs:e.stats?.inspectorObserverWallMs, observerTimingContaminatedCallbacks:e.stats?.observerTimingContaminatedCallbacks||0, observerTimingContaminatedWallMs:e.stats?.observerTimingContaminatedWallMs, inspectorFlushMs:e.stats?.inspectorFlushMs, largeDomMode:e.stats?.largeDomMode===true, fastModeUsed:e.stats?.fastModeUsed===true, fastModeCallbacks:e.stats?.fastModeCallbacks||0, fastModeMutations:e.stats?.fastModeMutations||0, budgetSkippedMutationRecords:e.stats?.budgetSkippedMutationRecords, budgetExceededCallbacks:e.stats?.budgetExceededCallbacks||0, recordLimitCallbacks:e.stats?.recordLimitCallbacks||0, fastModeReasons:(e.stats?.fastModeReasons||[]).slice(0,6), maxObserverCallbackMs:e.stats?.maxObserverCallbackMs||0, observerCallbacksOver16ms:e.stats?.observerCallbacksOver16ms||0, observerCallbacksOver50ms:e.stats?.observerCallbacksOver50ms||0, topPatterns:(e.stats?.topPatterns||[]).slice(0,8) } });
@@ -1734,7 +1743,7 @@ function compactVersionProjection(e) {
 // A bounded index reader on browsers implementing IDBIndex.getAllRecords.
 // Equal timestamp keys are drained in primary-key order before advancing the
 // range. The cursor fallback preserves the old ordering and transaction scope.
-function scanExportRows(source, indexed, consume, fail, batchSize=128) {
+function scanExportRows(source, indexed, consume, fail, batchSize=512) {
   const batched = indexed && typeof source.getAllRecords === 'function' && typeof IDBKeyRange !== 'undefined' && typeof indexedDB?.cmp === 'function';
   const handle = (req, next) => { req.onerror=()=>fail(req.error||new Error('Inspector export read failed.')); req.onsuccess=()=>{try{next(req.result);}catch(e){fail(e);}}; };
   const cursor = (range, after, done) => {
@@ -4814,6 +4823,7 @@ function buildSummary(events, captureBounds = null) {
 
   return {
     totalEvents: events.length,
+    tabDiscardDiagnostics: SCI_REPORT.discardReport(events),
     departureDelivery: SCI_REPORT.departureDelivery(events),
     backupHelperWorkload: SCI_REPORT.backupHelperWorkload(events),
     recordingCoverage: SCI_REPORT.coverage(events,captureBounds,captureHealth,researchExport?.runDiagnostics),
@@ -5924,8 +5934,8 @@ function sanitizeEventForExport(event, projected=null) {
   if(event.type==='counter-maintenance')return SCI_MAINTENANCE.retainedProjection(event,true)||{type:'counter-maintenance',subtype:'invalid',ts:Number.isSafeInteger(event.ts)?event.ts:null};
   if(event.type==='qol'&&event.feature==='generation-quota')event=stripQuotaAccountScope(event);
   if(event.type==='qol'&&event.feature==='generation-quota'&&event.subtype==='account')event={...event,payload:{accountEvidenceObserved:true},meta:null,counts:null};
-  if(event.type==='driver'&&QUOTA_RESEARCH_ACTIONS.has(event.subtype)){const p=compactVersionProjection(event);return sanitizeForExport(p?{...p,id:typeof event.id==='number'?event.id:undefined}:{type:'driver',subtype:'quota-research-invalid',ts:event.ts});}
-  if(event.type==='research')return sanitizeForExport({...((researchProjection(event))||{type:'research',subtype:'unknown',ts:event.ts}),id:typeof event.id==='number'?event.id:undefined});
+  if(event.type==='driver'&&QUOTA_RESEARCH_ACTIONS.has(event.subtype)){const p=reuse||compactVersionProjection(event);return sanitizeForExport(p?{...p,id:typeof event.id==='number'?event.id:undefined}:{type:'driver',subtype:'quota-research-invalid',ts:event.ts});}
+  if(event.type==='research')return sanitizeForExport({...((reuse||researchProjection(event))||{type:'research',subtype:'unknown',ts:event.ts}),id:typeof event.id==='number'?event.id:undefined});
   const safe = sanitizeLegacyDomMutationForExport(SCI_NATIVE_SETTINGS.sanitizeEvent(event,sanitizeForExport));
   if(event.type==='qol'){
     const metrics=reuse&&Object.hasOwn(reuse,'qolSyncMetricEvidence')?reuse.qolSyncMetricEvidence:SCI_REPORT.syncMetricSample(event),ce=reuse?.qolChatExportTerminalEvidence??SCI_REPORT.chatExportSample(event),timing=reuse&&Object.hasOwn(reuse,'qolOperationTimingEvidence')?reuse.qolOperationTimingEvidence:SCI_REPORT.operationTimingSample(event);
@@ -6058,9 +6068,18 @@ async function exportJson() {
       ext = '.json.gz';
     }
     const url = URL.createObjectURL(blob), a = document.createElement('a');
-    a.href = url; a.download = `spicychat-inspector-${new Date().toISOString().replace(/[:.]/g,'-')}${ext}`; a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
-    receipt.outcome='download-requested';receipt.outputBytes=blob.size;
+    a.href = url; a.download = `spicychat-inspector-${new Date().toISOString().replace(/[:.]/g,'-')}${ext}`;
+    receipt.outputBytes=blob.size;receipt.outputFilename=a.download;
+    const downloadStart=performance.now();
+    if(chrome.downloads?.download && chrome.downloads?.search){
+      try {
+        const id=await chrome.downloads.download({url,filename:a.download,saveAs:false});
+        receipt.downloadId=id;receipt.outcome='download-requested';receipt.downloadInitiationWallMs=performance.now()-downloadStart;
+        const deadline=Date.now()+30000;
+        while(Date.now()<deadline){const [item]=await chrome.downloads.search({id});if(item?.state==='complete'||item?.state==='interrupted'){receipt.outcome=item.state==='complete'?'download-complete':'download-interrupted';receipt.downloadTerminalWallMs=performance.now()-downloadStart;break;}await new Promise(r=>setTimeout(r,500));}
+      } finally {setTimeout(()=>URL.revokeObjectURL(url),60000);}
+    } else {a.click();receipt.outcome='download-requested';receipt.downloadInitiationWallMs=performance.now()-downloadStart;setTimeout(()=>URL.revokeObjectURL(url),60000);}
+    receipt.downloadCompletionObservable=!!chrome.downloads?.search;
   } catch (err) {
     receipt.outcome='failed';
     console.error('Inspector export failed', err);

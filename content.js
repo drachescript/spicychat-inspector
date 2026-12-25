@@ -1,8 +1,8 @@
 (() => {
   // Static source stamp: never call the runtime manifest API from an injected
   // page script. The runtime API can disappear after a hot extension reload.
-  const INSPECTOR_VERSION = '0.1.38';
-  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.38-source-v2';
+  const INSPECTOR_VERSION = '0.1.39';
+  const INSPECTOR_CONTENT_BUILD = 'sci-content-0.1.39-source-v2';
   const PAGE_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   // The main collector and the additive Driver-support probe are two IIFEs in
   // the same content-script world. Link their shutdowns by this *instance-local*
@@ -1929,7 +1929,7 @@ function quotaGenerationMetadata(v){
     // Page Lifecycle API signals help distinguish a genuinely idle page from a tab
     // that Chrome froze, restored from BFCache, or discarded/reloaded.
     window.addEventListener('pageshow', e => {
-      emit({ type: 'lifecycle', subtype: 'page-show', persisted: !!e.persisted, wasDiscarded: !!document.wasDiscarded, interaction: interactionState() });
+      emit({ type: 'lifecycle', subtype: 'page-show', persisted: !!e.persisted, wasDiscarded: !!document.wasDiscarded, interaction: interactionState(), ...(e.persisted?{deliveryAfterRestore:inspectorDeliverySample()}: {}) });
       setTimeout(() => samplePagePressure('page-show'), 250);
     });
     window.addEventListener('pagehide', e => {
@@ -3199,7 +3199,7 @@ function quotaGenerationMetadata(v){
       counts,
       meta,
       attribution: { source: 'qol', confidence: 'confirmed', reason: 'Explicit QoL diagnostic telemetry.' },
-      payload: feature==='shared-scanner' ? (SCI_SCANNER.payload({type:'qol',feature,subtype,payload:inner})??sanitizeQolTrace(inner)) : sanitizeQolTrace(inner)
+      payload: feature==='shared-scanner' ? (SCI_SCANNER.payload({type:'qol',feature,subtype,payload:inner},true)??sanitizeQolTrace(inner)) : sanitizeQolTrace(inner)
     };
   }
   function expandQolTelemetry(data, transport = 'postMessage') {
@@ -3957,7 +3957,7 @@ function quotaGenerationMetadata(v){
       if (rawBridgeEvent.type === 'lifecycle' &&
           (rawBridgeEvent.subtype === 'bridge-installed' || rawBridgeEvent.subtype === 'bridge-pong')) {
         const v=rawBridgeEvent.bridgeProducerVersion,b=rawBridgeEvent.bridgeProducerBuild;
-        if(typeof v==='string' && /^\d{1,5}\.\d{1,5}\.\d{1,5}$/.exec(v)?.[0]===v && b===`sci-bridge-${v}-source-v1`){bridgeReportedVersion=v;bridgeReportedBuild=b;}
+        if(typeof v==='string' && /^\d{1,5}\.\d{1,5}\.\d{1,5}$/.exec(v)?.[0]===v && [ `sci-bridge-${v}-source-v1`, `sci-bridge-${v}-source-v2` ].includes(b)){bridgeReportedVersion=v;bridgeReportedBuild=b;}
         else {bridgeReportedVersion=null;bridgeReportedBuild=null;}
         noteBridgeReady(rawBridgeEvent.subtype);
       }

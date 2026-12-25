@@ -1,3 +1,12 @@
+## 0.1.39
+- Accept exact v1/v2 source stamps independently of installed manifest; preserve raw historical identities and compact projection evidence.
+- Observe browser discard-state changes locally and summarize distinct lifecycle signals and fixed QoL discard/protection markers.
+- Add bounded backup-worker tab navigation and sampled heap trends; distinguish BFCache from document starts and explicit producer completion markers.
+- Preserve BFCache restoration delivery counters without additional unload work. Reuse eligible export projections and expose output filename, bytes and download initiation timing; completion remains unknown when the browser API is unavailable.
+- Preserve fixed scanner ranking field presence and validation evidence at capture, distinguishing absent producer fields from invalid fields and later projection mismatches. Historical missing provenance remains unknown. Retain explicit first eligible candidate and first rendered card timing.
+- Increase bounded export record batches from 128 to 512, preserving timestamp ties and snapshot consistency.
+- Correct active-tab build checks for the current source build format.
+
 ## 0.1.38
 - Extended scanner schema 1 reporting and December 21 reference baseline.
 - Passive sync error and recovery evidence classification; native causes require explicit markers.

@@ -1,9 +1,9 @@
 /* Source stamps are observations, not a retrospective installation lookup. */
 (function(root){
   'use strict';
-  const EXPORTER_VERSION='0.1.38';
+  const EXPORTER_VERSION='0.1.39';
   const valid=v=>typeof v==='string'&&/^\d{1,5}\.\d{1,5}\.\d{1,5}$/.exec(v)?.[0]===v;
-  const stamp=(v,b,kind)=>valid(v)&&typeof b==='string'&&b===`sci-${kind}-${v}-source-v1`?v:null;
+  const stamp=(v,b,kind)=>valid(v)&&typeof b==='string'&&(b===`sci-${kind}-${v}-source-v1`||b===`sci-${kind}-${v}-source-v2`)?v:null;
   function content(e){return stamp(e?.recordingProducerVersion,e?.recordingProducerBuild,'content');}
   function bridge(e){return stamp(e?.bridgeProducerVersion,e?.bridgeProducerBuild,'bridge');}
   function actual(e){const v=content(e);if(!v)return null;return e.type==='network'&&/^(fetch|xhr)-(request|response|error|incomplete)$/.test(e.subtype||'')?(bridge(e)===v?v:null):v;}

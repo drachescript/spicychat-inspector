@@ -13,12 +13,12 @@ const SCI_SCANNER = (() => {
     source: ['background','content','worker'],
   };
   const counts=['eligible','evidenceRows','positiveFacets','inventoryRows','returnedInventoryRows','reusedInventoryRecords','encryptedPayloadBytes','backgroundSeq','runOrdinal','sliceOrdinal','requestOrdinal','requests','completed','pending','rows','uniqueBots','cacheHits','cacheMisses','reused','duplicates','retries','candidates','recommendations','changedRecords','bytes','requestBudget','inFlight','status'];
-  const times=['firstCardsMs','durationMs','requestMs','queueMs','waitMs','checkpointMs','rankMs','syncMs','elapsedMs','firstRecommendationMs','firstSyncMs','plannedWaitMs','actualWaitMs'];
+  const times=['firstEligibleCandidateMs','firstRenderedCardMs','firstCardsMs','durationMs','requestMs','queueMs','waitMs','checkpointMs','rankMs','syncMs','elapsedMs','firstRecommendationMs','firstSyncMs','plannedWaitMs','actualWaitMs'];
   const number=(v,max=1e12)=>typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=max;
   const integer=v=>number(v,1e12)&&Number.isSafeInteger(v);
   const timestamp=v=>Number.isSafeInteger(v)&&v>0&&v<=253402300799999;
   const isEvent=e=>e?.type==='qol'&&e.feature==='shared-scanner'&&(legacy.has(e.subtype)||details.has(e.subtype));
-  function payload(e) {
+  function payload(e, observeSource=false) {
     if(!isEvent(e))return null;
     const p=e.payload||{}, out={};
     for(const k of counts)if(integer(p[k])&&(k!=='status'||p[k]<=599))out[k]=p[k];
@@ -31,6 +31,17 @@ const SCI_SCANNER = (() => {
         const allowed=/^(?:no[-_](?:evidence|profile|match|metadata|facets)|blocked|excluded|seen|opened|messaged|duplicate|ineligible|language|tags?|definition[-_]size|low[-_](?:score|relevance|confidence)|insufficient[-_](?:evidence|score)|profile[-_]not[-_]ready|cold[-_]sample|not[-_]interested|unknown)$/i;
         for(const [k,v] of Object.entries(reasons).slice(0,100))if(integer(v)){const key=allowed.test(k)?k:'other';out.rejectionCounts[key]=(out.rejectionCounts[key]??0)+v;}
       }
+    }
+    // Only fixed field names and enum states are retained, never rejected values.
+    if(e.subtype==='scanner-ranking-end'){
+      const fields=['eligible','evidenceRows','positiveFacets','profileReady','coldSample','rejectionCounts'];
+      const coverage={};
+      for(const k of fields){
+        const present=k==='rejectionCounts'?['rejectionCounts','rejections','rejectionReasons'].some(x=>Object.hasOwn(p,x)):Object.hasOwn(p,k);
+        if(observeSource)coverage[k]=Object.hasOwn(out,k)?'accepted':present?'invalid':'absent';
+        else if(['accepted','invalid','absent'].includes(p.rankingFieldCoverage?.[k]))coverage[k]=p.rankingFieldCoverage[k];
+      }
+      if(Object.keys(coverage).length)out.rankingFieldCoverage=coverage;
     }
     if(timestamp(p.backgroundTs))out.backgroundTs=p.backgroundTs;
     for(const [k,values] of Object.entries(enums))if(values.includes(p[k]))out[k]=p[k];
@@ -96,7 +107,7 @@ const SCI_SCANNER = (() => {
       'scanner-checkpoint-end':['checkpointMs','durationMs'],
       'scanner-ranking-end':['rankMs','durationMs'],
       'scanner-sync-end':['syncMs','durationMs','firstSyncMs'],
-      'scanner-first-recommendations':['firstCardsMs','firstRecommendationMs','elapsedMs'],
+      'scanner-first-recommendations':['firstCardsMs','firstRecommendationMs','firstEligibleCandidateMs','firstRenderedCardMs','elapsedMs'],
       'scanner-slice-end':['durationMs'], 'scanner-task-end':['durationMs'], 'scanner-candidate-end':['durationMs'], 'scanner-run-end':['elapsedMs']
     };
     for(const {e,p,t,scope} of detailRows){
@@ -139,9 +150,14 @@ const SCI_SCANNER = (() => {
     for(const k of Object.keys(timing))timing[k]=distribution(timing[k]);
     for(const ep of Object.values(endpoints))ep.requestMs=distribution(ep.requestMs);
     const stats=a=>({samples:a.length,total:a.length?a.reduce((x,y)=>x+y,0):null,mean:a.length?rounded(a.reduce((x,y)=>x+y,0)/a.length):null});
-    const ranking={operations:extended.ranking.length,fields:{},profileReady:{true:0,false:0,missing:0},coldSample:{true:0,false:0,missing:0,numeric:0},rejections:{},rejectionSamples:0};
+    const ranking={fieldCoverage:{},operations:extended.ranking.length,fields:{},profileReady:{true:0,false:0,missing:0},coldSample:{true:0,false:0,missing:0,numeric:0},rejections:{},rejectionSamples:0};
     for(const k of ['candidates','eligible','evidenceRows','positiveFacets','recommendations'])ranking.fields[k]=stats(extended.ranking.map(p=>p[k]).filter(integer));
     for(const p of extended.ranking){ranking.profileReady[p.profileReady===undefined?'missing':String(p.profileReady)]++;ranking.coldSample[p.coldSample===undefined?'missing':typeof p.coldSample==='number'?'numeric':String(p.coldSample)]++;if(p.rejectionCounts){ranking.rejectionSamples++;for(const [k,v] of Object.entries(p.rejectionCounts))ranking.rejections[k]=(ranking.rejections[k]??0)+v;}}
+    for(const k of ['eligible','evidenceRows','positiveFacets','profileReady','coldSample','rejectionCounts']){
+      const c={accepted:0,invalid:0,absent:0,unknown:0,projectionMismatch:0};
+      for(const p of extended.ranking){const state=p.rankingFieldCoverage?.[k];if(state==='accepted'&&!Object.hasOwn(p,k))c.projectionMismatch++;else c[state??'unknown']++;}
+      ranking.fieldCoverage[k]=c;
+    }
     const paired=extended.ranking.filter(p=>integer(p.candidates)&&integer(p.eligible)&&p.eligible<=p.candidates),den=paired.reduce((a,p)=>a+p.candidates,0);
     ranking.eligibilityRate=den?paired.reduce((a,p)=>a+p.eligible,0)/den:null;
     const baseline={requests:3627,successfulRequests:3625,fastestSustainedPerMinute:67.64,backgroundPerMinute:3.32,medianRequestMs:176,medianQueueMs:310,inventoryShare:.979,rankingOperations:18,discoveredCandidates:160,recommendations:0,quickOnboardingMs:948};
@@ -932,8 +948,8 @@ if(typeof module==='object'&&module.exports)module.exports=SCI_MAINTENANCE;
 
 // END GENERATED SCT BACKGROUND MODULES
 
-const RECEIVER_VERSION = '0.1.38';
-const RECEIVER_BUILD = 'sci-receiver-0.1.38-source-v2';
+const RECEIVER_VERSION = '0.1.39';
+const RECEIVER_BUILD = 'sci-receiver-0.1.39-source-v2';
 const DB_NAME = 'spicychat-inspector';
 const DB_VERSION = 3;
 const STORE = 'events';
@@ -2978,6 +2994,11 @@ migrateExistingDomTextPrivacy().catch(() => {});
 migrateExistingNetworkPrivacy().catch(() => {}); migrateExistingRequestIdentifierPrivacy().catch(() => {}); migrateExistingNativeMemoryPrivacy().catch(() => {}); migrateExistingUrlPrivacy().catch(() => {}); migrateExistingFavoritesSearchPrivacy().catch(() => {});
 migrateSettingsFor004().catch(() => {});
 
+if(chrome.tabs?.onUpdated)chrome.tabs.onUpdated.addListener((tabId,change,tab)=>{
+  if(typeof change.discarded!=='boolean')return;
+  try{const u=new URL(tab.url||'');if(u.protocol!=='https:'||!/(^|\.)spicychat\.ai$/.test(u.hostname))return;}catch(_){return;}
+  addEvent({type:'lifecycle',subtype:'browser-discard-state',ts:Date.now(),tabId,wasDiscarded:change.discarded,receiverProducerVersion:RECEIVER_VERSION,receiverProducerBuild:RECEIVER_BUILD,installedVersionAtReceipt:chrome.runtime.getManifest().version}).catch(()=>{});
+});
 if (chrome.tabs?.onRemoved) chrome.tabs.onRemoved.addListener(tabId => { tabPageRoles.delete(tabId); });
 
 async function prepareIncomingEvent(rawEvent, sender) {
@@ -3002,8 +3023,9 @@ async function prepareIncomingEvent(rawEvent, sender) {
   delete event.receiverProducerBuild;
   event.receiverProducerVersion = RECEIVER_VERSION;
   event.receiverProducerBuild = RECEIVER_BUILD;
-  if (typeof event.recordingProducerVersion === "string" && /^\d{1,5}\.\d{1,5}\.\d{1,5}$/.exec(event.recordingProducerVersion)?.[0] === event.recordingProducerVersion && event.recordingProducerBuild === `sci-content-${event.recordingProducerVersion}-source-v1`) {
-    event.installedVersionAtReceipt = chrome.runtime.getManifest().version;
+  event.installedVersionAtReceipt = chrome.runtime.getManifest().version;
+  if (typeof event.recordingProducerVersion === "string" && /^\d{1,5}\.\d{1,5}\.\d{1,5}$/.exec(event.recordingProducerVersion)?.[0] === event.recordingProducerVersion && [`sci-content-${event.recordingProducerVersion}-source-v1`,`sci-content-${event.recordingProducerVersion}-source-v2`].includes(event.recordingProducerBuild)) {
+    // Valid source stamp retained independently of installed manifest.
   } else { delete event.recordingProducerVersion; delete event.recordingProducerBuild; }
   event = applyDomMutationTextPrivacy(event).event;
   const explicitRole = event.pageRole || recommendationWorkerRoleFromUrl(event.href || event.pageUrl || event.url || sender.tab?.url);
